@@ -298,6 +298,41 @@ async function pollPresence() {
   }
 }
 
+// "Authentication Failed" boxes: leave the box up so you can read it, then as
+// soon as you click OK, kill that client so it can't linger in the background
+// (Roblox otherwise takes ~10s to quit and then respawns itself in the tray).
+const authBoxPids = new Set();
+let authWatchTimer = null;
+let authWatchUntil = 0;
+function noteAuthBoxes(pids) {
+  let fresh = 0;
+  for (const pid of pids || []) if (!authBoxPids.has(pid)) { authBoxPids.add(pid); fresh++; }
+  if (fresh) {
+    log(`Roblox refused the login (Authentication Failed 403). This comes from Roblox, not the app. Click OK on the box and that client is closed.`, 'error');
+    startAuthWatch(0);
+  }
+}
+function startAuthWatch(ms) {
+  authWatchUntil = Math.max(authWatchUntil, Date.now() + ms);
+  if (authWatchTimer) return;
+  let busy = false;
+  authWatchTimer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const r = await launcher.cleanupRobloxLeftovers();
+      const showing = new Set(r.authBox);
+      noteAuthBoxes(r.authBox);
+      const closedBox = [...authBoxPids].filter(pid => !showing.has(pid)); // OK was clicked
+      if (closedBox.length) {
+        await launcher.killProcesses(closedBox);
+        closedBox.forEach(pid => { authBoxPids.delete(pid); seenWithWindow.delete(String(pid)); });
+      }
+      if (!authBoxPids.size && Date.now() > authWatchUntil) { clearInterval(authWatchTimer); authWatchTimer = null; }
+    } catch { /* transient */ } finally { busy = false; }
+  }, 1500);
+}
+
 let zombieTimer;
 let recheckTimer;
 const seenWithWindow = new Set();   // pids that have had a game window at some point
@@ -318,10 +353,10 @@ function restartTimers() {
   if (settings.killClosedClients !== false) {
     zombieTimer = setInterval(async () => {
       try {
-        // Roblox's own tray instances and "Authentication Failed" boxes: close
-        // them right away (they never become a game) and say why.
-        const left = await launcher.cleanupRobloxLeftovers().catch(() => ({ tray: 0, authFailed: 0 }));
-        if (left.authFailed) log(`Roblox refused the login (Authentication Failed 403) on ${left.authFailed} client${left.authFailed > 1 ? 's' : ''} and it was closed. This comes from Roblox, not the app: try again in a bit, or test joining from roblox.com.`, 'error');
+        // Roblox's own tray instances get closed right away (they never become a
+        // game); "Authentication Failed" boxes are handed to the auth watcher.
+        const left = await launcher.cleanupRobloxLeftovers().catch(() => ({ tray: 0, authBox: [] }));
+        noteAuthBoxes(left.authBox);
         if (left.tray) log(`Closed ${left.tray} Roblox background tray process${left.tray > 1 ? 'es' : ''}`);
         const procs = await launcher.listRobloxProcesses();
         const alive = new Set(procs.map(p => p.pid));
@@ -488,6 +523,10 @@ async function joinWith(acc, opts) {
     err.launchCrash = true;
     throw err;
   }
+
+  // Watch closely for an "Authentication Failed" box for a bit, so the client is
+  // closed the moment you click OK on it.
+  startAuthWatch(25000);
 
   if (settings.labelWindows !== false) startWindowLabeler();
 }

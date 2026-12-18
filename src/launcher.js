@@ -155,12 +155,13 @@ $out -join "\`n"`);
 }
 
 /**
- * Closes Roblox leftovers that are never useful to us:
- *  - tray instances (Roblox 0.751+ restarts itself as `--launch-to-tray` when a
- *    client quits, and that process just sits in the background), and
- *  - clients stuck on an "Authentication Failed" error box.
- * Returns { tray, authFailed } counts. The slow command-line scan only runs when
- * some Roblox process has no visible window.
+ * Closes Roblox tray instances (Roblox 0.751+ restarts itself as
+ * `--launch-to-tray` when a client quits, and that process just sits in the
+ * background),
+ * and reports clients showing an "Authentication Failed" error box (left open
+ * so you can read it; the caller closes the process once you click OK).
+ * Returns { tray: count closed, authBox: [pids] }. The slow command-line scan
+ * only runs when some Roblox process has no visible window.
  */
 async function cleanupRobloxLeftovers() {
   const out = await ps(`
@@ -196,16 +197,16 @@ $tray = 0
 if (@($procs | Where-Object { -not $vis.ContainsKey([int]$_.Id) }).Count) {
   Get-CimInstance Win32_Process -Filter "Name='RobloxPlayerBeta.exe'" | Where-Object { $_.CommandLine -match '--launch-to-tray' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $tray++ }
 }
-foreach ($k in $bad.Keys) { Stop-Process -Id $k -Force -ErrorAction SilentlyContinue }
-"{0} {1}" -f $tray, $bad.Count`);
-  const [tray, authFailed] = String(out).trim().split(/\s+/).map(Number);
-  return { tray: tray || 0, authFailed: authFailed || 0 };
+"{0}|{1}" -f $tray, (@($bad.Keys) -join ',')`);
+  const [tray, boxes] = String(out).trim().split('|');
+  return { tray: Number(tray) || 0, authBox: String(boxes || '').split(',').filter(Boolean).map(Number) };
 }
 
 /** Force-kill the given process ids. */
 async function killProcesses(pids) {
   if (!pids || !pids.length) return;
-  await ps(`Stop-Process -Id ${pids.map(Number).filter(Boolean).join(',')} -Force -ErrorAction SilentlyContinue`);
+  // Some of them may already be gone; that's fine, never throw for it.
+  await ps(`$ProgressPreference='SilentlyContinue'; Stop-Process -Id ${pids.map(Number).filter(Boolean).join(',')} -Force -ErrorAction SilentlyContinue; exit 0`).catch(() => {});
 }
 
 // Each client we launch carries its account's browserTrackerId in its command
