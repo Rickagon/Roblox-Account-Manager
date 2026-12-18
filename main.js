@@ -318,6 +318,11 @@ function restartTimers() {
   if (settings.killClosedClients !== false) {
     zombieTimer = setInterval(async () => {
       try {
+        // Roblox's own tray instances and "Authentication Failed" boxes: close
+        // them right away (they never become a game) and say why.
+        const left = await launcher.cleanupRobloxLeftovers().catch(() => ({ tray: 0, authFailed: 0 }));
+        if (left.authFailed) log(`Roblox refused the login (Authentication Failed 403) on ${left.authFailed} client${left.authFailed > 1 ? 's' : ''} and it was closed. This comes from Roblox, not the app: try again in a bit, or test joining from roblox.com.`, 'error');
+        if (left.tray) log(`Closed ${left.tray} Roblox background tray process${left.tray > 1 ? 'es' : ''}`);
         const procs = await launcher.listRobloxProcesses();
         const alive = new Set(procs.map(p => p.pid));
         for (const pid of [...seenWithWindow]) if (!alive.has(pid)) seenWithWindow.delete(pid);
@@ -426,6 +431,9 @@ async function joinWith(acc, opts) {
     : Promise.resolve(0);
   const ticketP = client.getAuthTicket();
   ticketP.catch(() => {}); // avoid an unhandled rejection while it runs ahead; re-thrown at the await
+  // Roblox's background tray instance (0.751+) must not be around when a new
+  // client starts; it can grab the launch instead of a fresh client.
+  const trayP = launcher.cleanupRobloxLeftovers().catch(() => null);
 
   const launch = { browserTrackerId: acc.browserTrackerId };
 
@@ -456,7 +464,7 @@ async function joinWith(acc, opts) {
   }
 
   // Make sure the old client is gone before launching the new one.
-  const closed = await closeP;
+  const [closed] = await Promise.all([closeP, trayP]);
   if (closed) log(`${acc.username}: closed previous client`);
 
   launch.ticket = await ticketP; // re-throws here if the ticket fetch failed

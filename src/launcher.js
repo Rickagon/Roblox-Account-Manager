@@ -154,6 +154,54 @@ $out -join "\`n"`);
   });
 }
 
+/**
+ * Closes Roblox leftovers that are never useful to us:
+ *  - tray instances (Roblox 0.751+ restarts itself as `--launch-to-tray` when a
+ *    client quits, and that process just sits in the background), and
+ *  - clients stuck on an "Authentication Failed" error box.
+ * Returns { tray, authFailed } counts. The slow command-line scan only runs when
+ * some Roblox process has no visible window.
+ */
+async function cleanupRobloxLeftovers() {
+  const out = await ps(`
+$ProgressPreference='SilentlyContinue'
+$procs = @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)
+if (-not $procs.Count) { return }
+Add-Type @"
+using System;using System.Text;using System.Runtime.InteropServices;
+public class RamCl {
+ [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+ [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+ [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+ public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+}
+"@ -ErrorAction SilentlyContinue
+$ids = @{}; foreach ($p in $procs) { $ids[[int]$p.Id] = $true }
+$vis = @{}; $bad = @{}
+$cb = [RamCl+EnumWindowsProc]{ param($h,$l)
+  if ([RamCl]::IsWindowVisible($h)) {
+    $procId = 0; [RamCl]::GetWindowThreadProcessId($h, [ref]$procId) | Out-Null
+    if ($ids.ContainsKey([int]$procId)) {
+      $vis[[int]$procId] = $true
+      $sb = New-Object System.Text.StringBuilder 256
+      [RamCl]::GetWindowText($h, $sb, 256) | Out-Null
+      if ($sb.ToString() -match 'Authentication Failed') { $bad[[int]$procId] = $true }
+    }
+  }
+  return $true
+}
+[RamCl]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+$tray = 0
+if (@($procs | Where-Object { -not $vis.ContainsKey([int]$_.Id) }).Count) {
+  Get-CimInstance Win32_Process -Filter "Name='RobloxPlayerBeta.exe'" | Where-Object { $_.CommandLine -match '--launch-to-tray' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $tray++ }
+}
+foreach ($k in $bad.Keys) { Stop-Process -Id $k -Force -ErrorAction SilentlyContinue }
+"{0} {1}" -f $tray, $bad.Count`);
+  const [tray, authFailed] = String(out).trim().split(/\s+/).map(Number);
+  return { tray: tray || 0, authFailed: authFailed || 0 };
+}
+
 /** Force-kill the given process ids. */
 async function killProcesses(pids) {
   if (!pids || !pids.length) return;
@@ -396,6 +444,7 @@ module.exports = {
   closeClientsFor,
   countRobloxClients,
   listRobloxProcesses,
+  cleanupRobloxLeftovers,
   killProcesses,
   listRobloxWindows,
   applyWindowTitles,
