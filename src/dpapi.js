@@ -35,7 +35,9 @@ $b=[Convert]::FromBase64String($in)
 $e=[Convert]::FromBase64String('${ENTROPY_B64}')
 $p=[Security.Cryptography.ProtectedData]::Protect($b,$e,'CurrentUser')
 [Console]::Out.Write([Convert]::ToBase64String($p))`;
-  return Buffer.from(ps(script, buf.toString('base64')), 'base64');
+  const out = ps(script, buf.toString('base64'));
+  if (!out) throw new Error('DPAPI protect returned nothing'); // never save an empty vault
+  return Buffer.from(out, 'base64');
 }
 
 /** Buffer (DPAPI ciphertext) -> Buffer (plaintext). Throws if it can't decrypt. */

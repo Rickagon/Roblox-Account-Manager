@@ -6,6 +6,7 @@ const { RobloxClient } = require('./src/roblox');
 const { readRamFile } = require('./src/ramImport');
 const browser = require('./src/browser');
 const launcher = require('./src/launcher');
+const updater = require('./src/updater');
 
 // Keep data OUT of AppData: sandboxed launchers (MSIX-packaged apps) silently
 // redirect AppData writes into their own container, which made different
@@ -25,6 +26,7 @@ const DATA_DIR = app.getPath('userData');
 const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const RECENT_FILE = path.join(DATA_DIR, 'recent-games.json');
+const UPDATE_RESULT_FILE = path.join(DATA_DIR, 'update-result.json');
 const DEFAULT_RAM_DIR = path.join(app.getPath('downloads'), 'Roblox.Account.Manager.3.6.1', 'Roblox Account Manager');
 
 const DEFAULT_SETTINGS = {
@@ -76,7 +78,10 @@ function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
 }
 function writeJson(file, data) {
-  fs.writeFileSync(file, JSON.stringify(data, null, 2));
+  // Write aside, then swap in: a crash mid-write can't wipe your settings.
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, file);
 }
 function saveSettings() { writeJson(SETTINGS_FILE, settings); }
 function saveRecent() { writeJson(RECENT_FILE, recentGames); }
@@ -260,7 +265,11 @@ function keepAliveDue() {
 }
 
 async function runKeepAliveMode() {
-  if (!keepAliveDue() || !vault.accounts.length) return app.quit();
+  const leave = () => {
+    if (openAfterKeepAlive) app.relaunch({ args: [...(app.isPackaged ? [] : [app.getAppPath()]), ...openAfterKeepAlive] });
+    app.quit();
+  };
+  if (!keepAliveDue() || !vault.accounts.length) return leave();
 
   win = new BrowserWindow({
     width: 420,
@@ -279,23 +288,29 @@ async function runKeepAliveMode() {
   const dead = vault.accounts.filter(a => !a.valid).length;
   vault.saveNow();
   send('keepalive', { done: true, total: vault.accounts.length, dead });
-  setTimeout(() => app.quit(), dead ? 15000 : 4000);
+  setTimeout(leave, openAfterKeepAlive ? 0 : dead ? 15000 : 4000);
 }
 
+let presenceBusy = false;
 async function pollPresence() {
-  if (!settings.showPresence) return;
+  if (!settings.showPresence || presenceBusy) return;
   const ids = vault.accounts.filter(a => a.userId && a.valid).map(a => a.userId);
   if (!ids.length) return;
+  presenceBusy = true;
+  const asker = vault.accounts.find(a => a.valid);
   try {
     const out = {};
     for (let i = 0; i < ids.length; i += 50) {
-      const list = await anyValidClient().getPresence(ids.slice(i, i + 50));
+      const list = await clientFor(asker).getPresence(ids.slice(i, i + 50));
       for (const p of list) out[p.userId] = p;
     }
     send('presence', out);
   } catch (e) {
     console.error('presence', e.message);
-  }
+    // The account we asked with is logged out: flag it, so the next poll uses
+    // another one instead of the status dots staying dead for everybody.
+    if (e.status === 401 && (await checkAccount(asker)) === false) pushAccounts();
+  } finally { presenceBusy = false; }
 }
 
 // "Authentication Failed" boxes: leave the box up so you can read it, then as
@@ -352,7 +367,10 @@ function restartTimers() {
   // and stuck background instances that never opened a window at all (2.5 min
   // grace, so normal loading is never touched). In-game clients are left alone.
   if (settings.killClosedClients !== false) {
+    let busy = false;
     zombieTimer = setInterval(async () => {
+      if (busy) return;
+      busy = true;
       try {
         // Roblox's own tray instances get closed right away (they never become a
         // game); "Authentication Failed" boxes are handed to the auth watcher.
@@ -385,7 +403,7 @@ function restartTimers() {
           kill.forEach(pid => { seenWithWindow.delete(pid); windowlessSince.delete(pid); noWindowSince.delete(pid); });
           log(`Closed ${kill.length} leftover Roblox client${kill.length > 1 ? 's' : ''} that didn't exit`);
         }
-      } catch { /* transient */ }
+      } catch { /* transient */ } finally { busy = false; }
     }, 10000);
   }
 }
@@ -620,9 +638,7 @@ async function grabLockIfClear() {
 
 // ---------- Auto-update ----------
 // Checks the public GitHub repo's latest release on startup. If it's newer, the
-// renderer shows an "Update available" banner; applying it downloads the release
-// zip and hands off to a detached PowerShell script that waits for the app to
-// close, copies the new files over the install folder, and relaunches.
+// renderer shows an "Update available" banner; installing it is in src/updater.js.
 const UPDATE_REPO = 'Rickagon/Roblox-Account-Manager';
 
 function versionParts(v) { return String(v || '').replace(/^v/, '').split('.').map(n => parseInt(n, 10) || 0); }
@@ -634,7 +650,8 @@ function isNewerVersion(remote, local) {
   return false;
 }
 
-let pendingUpdate = null; // { version, url }
+let pendingUpdate = null; // { version, url, size }
+let updating = false;
 async function checkForUpdate(manual = false) {
   try {
     const res = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, {
@@ -645,8 +662,8 @@ async function checkForUpdate(manual = false) {
     const asset = (rel.assets || []).find(a => /\.zip$/i.test(a.name));
     if (!asset) throw new Error('the latest release has no downloadable .zip');
     if (isNewerVersion(rel.tag_name, app.getVersion())) {
-      pendingUpdate = { version: String(rel.tag_name).replace(/^v/, ''), url: asset.browser_download_url };
-      send('update', pendingUpdate);
+      pendingUpdate = { version: String(rel.tag_name).replace(/^v/, ''), url: asset.browser_download_url, size: asset.size };
+      if (!updating) send('update', pendingUpdate);
     } else if (manual) {
       send('update', { upToDate: true, version: app.getVersion() });
     }
@@ -658,40 +675,31 @@ async function checkForUpdate(manual = false) {
 async function applyUpdate() {
   if (!pendingUpdate) throw new Error('No update is available');
   if (!app.isPackaged) throw new Error('Auto-update only works in the installed app, not from source');
-  const os = require('os');
-  const { spawn } = require('child_process');
-  const tmp = path.join(os.tmpdir(), 'ram-update');
-  const zip = path.join(tmp, 'update.zip');
-  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* fresh */ }
-  fs.mkdirSync(tmp, { recursive: true });
-
-  log(`Downloading update v${pendingUpdate.version}…`);
-  const res = await fetch(pendingUpdate.url, { headers: { 'User-Agent': 'RobloxAccountManagerV2' } });
-  if (!res.ok) throw new Error(`download failed (${res.status})`);
-  fs.writeFileSync(zip, Buffer.from(await res.arrayBuffer()));
-
-  const dest = path.dirname(process.execPath); // the install folder
-  const unpack = path.join(tmp, 'new');
-  const updater = path.join(tmp, 'apply-update.ps1');
-  // Extract, wait for this app to exit, copy over the install folder, relaunch.
-  const script = `param([int]$ProcId,[string]$Zip,[string]$Unpack,[string]$Dest,[string]$Exe)
-$ErrorActionPreference='SilentlyContinue'
-Remove-Item $Unpack -Recurse -Force
-New-Item -ItemType Directory -Force -Path $Unpack | Out-Null
-Expand-Archive -Path $Zip -DestinationPath $Unpack -Force
-try { Wait-Process -Id $ProcId -Timeout 60 } catch {}
-Start-Sleep -Seconds 1
-robocopy $Unpack $Dest /E /R:4 /W:1 /NFL /NDL /NJH /NJS | Out-Null
-Start-Process -FilePath $Exe
-`;
-  fs.writeFileSync(updater, script, 'utf8');
-  log('Installing update - the app will restart…');
-  const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', updater,
-    '-ProcId', String(process.pid), '-Zip', zip, '-Unpack', unpack, '-Dest', dest, '-Exe', process.execPath],
-    { detached: true, stdio: 'ignore', windowsHide: true });
-  child.unref();
-  setTimeout(() => { isQuitting = true; app.quit(); }, 500); // give the log time to show
+  if (updating) return true;
+  updating = true;
+  const { version, url, size } = pendingUpdate;
+  try {
+    const dir = updater.makeWorkDir();
+    const zip = path.join(dir, 'update.zip');
+    await updater.download(url, zip, size, pct => send('updateProgress', `Downloading v${version}: ${pct}%`));
+    send('updateProgress', `Installing v${version}, the app will close and reopen by itself`);
+    // Resolves only when the installer is running and ready; until then nothing
+    // has changed and the app stays open.
+    await updater.startInstall({ dir, zip, version, dest: path.dirname(process.execPath), exe: process.execPath, result: UPDATE_RESULT_FILE });
+  } catch (e) {
+    updating = false;
+    throw new Error(`Update didn't install: ${e.message}`);
+  }
+  setTimeout(() => { isQuitting = true; app.quit(); }, 300);
   return true;
+}
+
+// Say how the last update went, once, after the restart.
+function reportUpdateResult() {
+  const r = updater.takeResult(UPDATE_RESULT_FILE);
+  if (!r) return;
+  if (r.ok && !isNewerVersion(r.version, app.getVersion())) log(`Updated to v${app.getVersion()}`);
+  else log(`The update to v${r.version} couldn't replace some files (code ${r.code}). Press Update now again, or download it from GitHub.`, 'error');
 }
 
 // ---------- IPC ----------
@@ -758,8 +766,10 @@ function registerIpc() {
     log(`Log in as ${acc.username} in the window that opened`);
     const r = await browser.login(PROFILES_DIR, { username: acc.username, password: acc.password });
     if (!r) return null;
-    if (r.user.id !== acc.userId) throw new Error(`You logged in as ${r.user.name}, not ${acc.username}. Nothing was changed.`);
-    vault.update(id, { cookie: r.cookie, password: r.password || acc.password, profileDir: r.profileDir, valid: !r.locked, cookieUpdatedAt: new Date().toISOString(), lastChecked: new Date().toISOString() });
+    // Imported accounts can come without an id: go by the name then.
+    const same = acc.userId ? r.user.id === acc.userId : r.user.name.toLowerCase() === String(acc.username).toLowerCase();
+    if (!same) throw new Error(`You logged in as ${r.user.name}, not ${acc.username}. Nothing was changed.`);
+    vault.update(id, { cookie: r.cookie, password: r.password || acc.password, profileDir: acc.profileDir || r.profileDir, userId: r.user.id, valid: !r.locked, cookieUpdatedAt: new Date().toISOString(), lastChecked: new Date().toISOString() });
     log(r.locked ? `${acc.username}: logged in but the account is LOCKED - unlock it on roblox.com` : `${acc.username}: logged in again`, r.locked ? 'error' : 'info');
     pushAccounts();
     return true;
@@ -768,8 +778,14 @@ function registerIpc() {
   handle('account:browser', async (id, url) => {
     const acc = vault.get(id);
     if (!acc.profileDir) vault.update(id, { profileDir: path.join(PROFILES_DIR, acc.id) });
-    await browser.openAccount(acc, acc.profileDir, cookie => {
-      vault.update(id, { cookie, cookieUpdatedAt: new Date().toISOString() });
+    await browser.openAccount(acc, acc.profileDir, async cookie => {
+      // Only if it's still this account: you may have switched to another one in
+      // that browser, and its login must not be saved under this name.
+      const probe = new RobloxClient(cookie);
+      const user = await probe.getAuthenticatedUser().catch(() => null);
+      if (!user?.id) return false; // not confirmed (yet)
+      if (user.id !== acc.userId) { log(`${acc.username}'s browser is now logged in as ${user.name}, so its login was not saved here`); return; }
+      vault.update(id, { cookie: probe.cookie, valid: true, cookieUpdatedAt: new Date().toISOString() });
       log(`${acc.username}: saved refreshed cookie from browser`);
     }, url, settings.pinnedSites || []);
   });
@@ -826,10 +842,13 @@ function registerIpc() {
   async function addOneCookie(raw) {
     const cookie = String(raw || '').trim().replace(/^\.ROBLOSECURITY=/, '');
     if (!cookie) return { ok: false, error: 'empty' };
-    const user = await new RobloxClient(cookie).getAuthenticatedUser().catch(() => null);
+    const probe = new RobloxClient(cookie);
+    let user;
+    try { user = await probe.getAuthenticatedUser(); }
+    catch (e) { return { ok: false, error: e.status === 401 ? 'invalid or expired' : e.message }; }
     if (!user?.id) return { ok: false, error: 'invalid or expired' };
     const acc = vault.upsert({
-      userId: user.id, username: user.name, displayName: user.displayName, cookie, valid: true,
+      userId: user.id, username: user.name, displayName: user.displayName, cookie: probe.cookie, valid: true, // probe.cookie: Roblox may have swapped it just now
       cookieUpdatedAt: new Date().toISOString(), lastChecked: new Date().toISOString(),
     });
     return { ok: true, username: acc.username };
@@ -1129,9 +1148,9 @@ function registerIpc() {
     let added = 0;
     let updated = 0;
     for (const a of list) {
-      const exists = a.userId && vault.findByUserId(a.userId);
-      vault.upsert(a);
-      exists ? updated++ : added++;
+      const exists = vault.findExisting(a);
+      if (exists) { vault.mergeImport(exists, a); updated++; }
+      else { vault.upsert(a); added++; }
     }
 
     // Bring over RAM's recent games list and a few settings if they're next to it.
@@ -1247,17 +1266,27 @@ function buildTray() {
   tray.on('double-click', showWindow);
 }
 
+let openAfterKeepAlive = null; // args to reopen the app with after a keep-alive run
+
+// The daily background check starts at logon too, right when "run on startup"
+// starts the app. When it has nothing to do it must leave before taking the
+// single-instance lock, or the real app would see it, think it's already
+// running, and close: no app, no Multi-Roblox lock.
+if (KEEPALIVE_MODE) {
+  settings = { ...DEFAULT_SETTINGS, ...readJson(SETTINGS_FILE, {}) };
+  if (!keepAliveDue()) process.exit(0);
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', (_e, argv) => {
     if (argv.includes('--keepalive')) return; // app is already open, its own timer keeps sessions alive
-    if (win && !win.isDestroyed()) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
-    }
+    // You (or Windows startup) opened the app during the background check: open
+    // it for real as soon as that check is done.
+    if (KEEPALIVE_MODE) { openAfterKeepAlive = argv.includes('--hidden') ? ['--hidden'] : []; return; }
+    if (!argv.includes('--hidden')) showWindow();
   });
 
   app.whenReady().then(async () => {
@@ -1282,6 +1311,8 @@ if (!gotLock) {
 
     if (settings.multiRoblox) ensureMultiRoblox();
     win.webContents.once('did-finish-load', () => {
+      setTimeout(reportUpdateResult, 1500); // after the page has hooked up its log
+      if (vault.loadFailed) setTimeout(() => log('Your saved accounts could not be read. The file is kept safe, nothing will be overwritten. Restart the app, and if this stays, keep the .roblox-account-manager-v2 folder.', 'error'), 2000);
       pollPresence();
       keepAlive(false);
       if (vault.accounts.some(a => !a.avatarUrl)) refreshAvatars();

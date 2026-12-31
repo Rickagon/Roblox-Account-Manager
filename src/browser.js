@@ -235,16 +235,17 @@ async function loginAutomated(profilesRoot, { username = '', password = '', wind
 
     const timer = setInterval(async () => {
       const cookie = await readRobloxCookie(ctx);
-      if (!cookie) return;
+      if (!cookie || done) return;
       tries++;
       const pw = capturedPassword || password;
       try {
-        const user = await new RobloxClient(cookie).getAuthenticatedUser();
+        const client = new RobloxClient(cookie);
+        const user = await client.getAuthenticatedUser();
         if (user?.id) {
           clearInterval(timer);
           // Resolve BEFORE closing: ctx.close() fires the 'close' handler, whose
           // finish(null) would otherwise win the race and discard this login.
-          finish({ cookie, password: pw, user, profileDir });
+          finish({ cookie: client.cookie, password: pw, user, profileDir }); // client.cookie: Roblox may have swapped it
           await ctx.close().catch(() => {});
           return;
         }
@@ -322,7 +323,10 @@ async function openAccount(account, profileDir, onCookie, url = 'https://www.rob
   let last = account.cookie;
   const sync = async () => {
     const c = await readRobloxCookie(ctx);
-    if (c && c !== last) { last = c; onCookie(c); }
+    if (!c || c === last) return;
+    const prev = last;
+    last = c;
+    if ((await onCookie(c)) === false) last = prev; // couldn't be saved yet, try again next time
   };
   const timer = setInterval(sync, 20000);
   ctx.on('page', p => p.on('close', sync));
@@ -447,7 +451,7 @@ async function loginRealChrome(exe, profilesRoot, { username = '', password = ''
         try { const b = JSON.parse(rq.postData); if (b?.password) capturedPassword = b.password; } catch { /* not JSON */ }
       }
     }
-  });
+  }).catch(e => { try { child.kill(); } catch { /* ignore */ } throw e; });
 
   // Start signed-out of Roblox but keep Arkose/FunCaptcha cookies (device trust).
   try {
@@ -485,6 +489,7 @@ async function loginRealChrome(exe, profilesRoot, { username = '', password = ''
       resolve(result);
     };
     child.on('exit', () => finish(null)); // user closed the window
+    if (exited) setTimeout(() => finish(null), 0); // ...already, before we got here
 
     const timer = setInterval(async () => {
       if (done) return;
@@ -497,8 +502,9 @@ async function loginRealChrome(exe, profilesRoot, { username = '', password = ''
       tries++;
       const pw = capturedPassword || password;
       try {
-        const user = await new RobloxClient(cookie).getAuthenticatedUser();
-        if (user?.id) return finish({ cookie, password: pw, user, profileDir });
+        const client = new RobloxClient(cookie);
+        const user = await client.getAuthenticatedUser();
+        if (user?.id) return finish({ cookie: client.cookie, password: pw, user, profileDir });
       } catch { /* 2-step pending or locked */ }
       // Logged in but /authenticated refused: probably a locked account. Read the
       // user from the page (the captcha is already done by now).

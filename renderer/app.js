@@ -480,11 +480,11 @@ async function setPasswordSelected() {
 let placeLookup, placeLookupSeq = 0;
 function updatePlaceName() {
   clearTimeout(placeLookup);
+  const seq = ++placeLookupSeq; // also drops an answer still on its way
   const place = $('#place-id').value.trim();
   const job = $('#job-id').value.trim();
   if (!place && !job) { $('#place-name').textContent = '-'; return; }
   $('#place-name').textContent = '…';
-  const seq = ++placeLookupSeq;
   placeLookup = setTimeout(async () => {
     const r = await window.ram.resolvePlace(place, job);
     if (seq !== placeLookupSeq) return; // a newer edit superseded this lookup
@@ -584,10 +584,10 @@ function prompt(title, value = '', type = 'text') {
     const dlg = $('#dlg-prompt'), input = $('#prompt-input');
     $('#prompt-title').textContent = title;
     input.value = value; input.type = type;
-    const done = r => { dlg.close(); resolve(r); };
+    const done = r => { dlg.onclose = null; dlg.close(); resolve(r); };
+    dlg.onclose = () => { if (!dlg.open) resolve(null); }; // Esc, X or Cancel (a late event must not hit a reopened dialog)
     $('#prompt-ok').onclick = () => done(input.value);
     input.onkeydown = e => { if (e.key === 'Enter') done(input.value); };
-    dlg.querySelector('[data-close]').onclick = () => done(null);
     dlg.showModal(); input.focus();
   });
 }
@@ -600,9 +600,9 @@ function confirmDialog(message, title = 'Confirm', okLabel = 'Confirm') {
     $('#confirm-ok').textContent = okLabel;
     let done = false;
     const finish = r => { if (done) return; done = true; dlg.close(); resolve(r); };
+    dlg.onclose = () => { if (!dlg.open) finish(false); }; // Esc or X
     $('#confirm-ok').onclick = () => finish(true);
     $('#confirm-cancel').onclick = () => finish(false);
-    dlg.querySelector('[data-close]').onclick = () => finish(false);
     dlg.showModal();
     $('#confirm-ok').focus();
   });
@@ -615,9 +615,9 @@ function batchDialog(title, hint, placeholder) {
     $('#batch-hint').textContent = hint;
     $('#batch-input').value = '';
     $('#batch-input').placeholder = placeholder;
-    const done = r => { dlg.close(); resolve(r); };
+    const done = r => { dlg.onclose = null; dlg.close(); resolve(r); };
+    dlg.onclose = () => { if (!dlg.open) resolve(null); }; // Esc, X or Cancel (a late event must not hit a reopened dialog)
     $('#batch-ok').onclick = () => done($('#batch-input').value);
-    dlg.querySelector('[data-close]').onclick = () => done(null);
     dlg.showModal(); $('#batch-input').focus();
   });
 }
@@ -781,7 +781,7 @@ function bind() {
 
   $('#place-id').oninput = () => { updatePlaceName(); saveTargets(); };
   $('#job-id').oninput = () => { updatePlaceName(); saveTargets(); };
-  $('#follow-user').oninput = saveTargets;
+  $('#follow-user').oninput = () => saveTargets();
   for (const id of ['#place-id', '#job-id', '#follow-user']) $(id).onchange = () => saveTargets(true);
   $('#btn-join').onclick = run(doJoin);
   $('#btn-follow').onclick = run(doFollow);
@@ -871,7 +871,9 @@ function bind() {
   // Live preview while the dialog is open.
   $('#s-theme').onchange = () => applyTheme($('#s-theme').value);
 
-  for (const dlg of $$('.dialog')) dlg.querySelector('[data-close]')?.addEventListener('click', () => dlg.close());
+  for (const b of $$('.dialog [data-close]')) b.addEventListener('click', () => b.closest('dialog').close());
+  // Closing Settings without saving undoes the theme preview.
+  $('#dlg-settings').addEventListener('close', () => applyTheme(state.settings.theme));
 
   // First-run welcome: each option just runs the matching Add Account flow.
   for (const b of $$('.welcome-opt')) b.onclick = run(() => addAccount(b.getAttribute('data-welcome')));
@@ -879,8 +881,12 @@ function bind() {
   // Update banner
   $('#update-now').onclick = run(async () => {
     $('#update-now').disabled = true;
-    $('#update-text').textContent = 'Downloading update… the app will restart.';
-    await api(window.ram.applyUpdate());
+    $('#update-text').textContent = 'Starting the download…';
+    try { await api(window.ram.applyUpdate()); }
+    catch (e) { // still open and unchanged: say why and let them retry
+      $('#update-text').textContent = e.message;
+      $('#update-now').disabled = false;
+    }
   });
   $('#update-dismiss').onclick = () => $('#update-banner').classList.add('hidden');
 
@@ -905,9 +911,12 @@ window.ram.onAccounts(list => {
 window.ram.onPresence(p => { state.presence = p; if (!isDragging) applyPresence(); });
 window.ram.onLog(({ msg, level }) => log(msg, level === 'error' ? 'error' : 'info'));
 window.ram.onMultiRoblox(active => { state.multiRobloxActive = active; updateMultiStatus(); });
-window.ram.onAsk2fa(async ({ reqId, username }) => {
-  const code = await prompt(`2-step verification code for ${username}`, '', 'text');
-  window.ram.answer2fa(reqId, code);
+let ask2faQueue = Promise.resolve(); // one prompt at a time, they share a dialog
+window.ram.onAsk2fa(({ reqId, username }) => {
+  ask2faQueue = ask2faQueue.then(async () => {
+    const code = await prompt(`2-step verification code for ${username}`, '', 'text');
+    window.ram.answer2fa(reqId, code);
+  }).catch(e => { window.ram.answer2fa(reqId, null); log(e.message, 'error'); });
 });
 window.ram.onUpdate(info => {
   const banner = $('#update-banner');
@@ -916,6 +925,7 @@ window.ram.onUpdate(info => {
   $('#update-now').disabled = false;
   banner.classList.remove('hidden');
 });
+window.ram.onUpdateProgress(text => { $('#update-text').textContent = text; });
 window.ram.onJoining(active => {
   const btn = $('#btn-join');
   btn.disabled = active;              // can't accidentally re-launch mid-batch

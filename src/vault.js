@@ -99,12 +99,20 @@ class Vault {
   saveNow() {
     clearTimeout(this._saveTimer);
     this._saveTimer = null;
+    // Nothing could be read and nothing was added: leave the file for a restart.
+    if (this.loadFailed && !this.accounts.length) return;
     // Safety: never wipe. Only write an empty vault if this session actually
     // loaded accounts and the user removed them all - never because a load
     // failed or returned empty while good data still sits on disk.
     if (this.accounts.length === 0 && !this._loadedNonEmpty && this._diskHasAccounts()) {
       console.error('Refusing to overwrite existing accounts with an empty vault.');
       return;
+    }
+    // The file on disk could not be read this session: put it aside before the
+    // first write, so newly added accounts can't replace the ones in there.
+    if (this.loadFailed) {
+      for (const f of [this.file, this.backup]) if (fs.existsSync(f)) fs.copyFileSync(f, `${f}.unreadable-${Date.now()}`);
+      this.loadFailed = false;
     }
     const data = dpapi.protect(Buffer.from(JSON.stringify(this.accounts), 'utf8'));
     const tmp = `${this.file}.${process.pid}.tmp`;
@@ -124,7 +132,13 @@ class Vault {
   save() {
     this._dirty = true;
     if (this._saveTimer) return;
-    this._saveTimer = setTimeout(() => this.saveNow(), 500);
+    this._saveTimer = setTimeout(() => {
+      try { this.saveNow(); }
+      catch (e) { // e.g. file briefly locked by a virus scan: keep it pending, try again
+        console.error('Saving accounts failed, retrying:', e.message);
+        this._saveTimer = setTimeout(() => { this._saveTimer = null; this.save(); }, 5000);
+      }
+    }, 500);
   }
 
   /** Flush a pending save immediately (used on quit). No-op if nothing changed. */
@@ -140,6 +154,26 @@ class Vault {
     return this.accounts.find(a => a.userId === userId);
   }
 
+  /** The saved account an imported one refers to (old files can lack the id). */
+  findExisting({ userId, username }) {
+    if (userId) return this.findByUserId(userId) || this.accounts.find(a => !a.userId && sameName(a, username));
+    return this.accounts.find(a => sameName(a, username));
+  }
+
+  /**
+   * Import into an account we already have. The imported file is usually older:
+   * it fills gaps and can revive an expired account, but never replaces a
+   * working login or anything you've typed in here.
+   */
+  mergeImport(acc, data) {
+    const blank = v => v === undefined || v === null || v === '' || v === 0;
+    for (const [k, v] of Object.entries(data)) if (blank(acc[k]) && !blank(v)) acc[k] = v;
+    if ((!acc.group || acc.group === 'Default') && data.group) acc.group = data.group;
+    if (acc.valid === false && data.cookie) { acc.cookie = data.cookie; acc.valid = data.valid !== false; }
+    this.save();
+    return acc;
+  }
+
   /** Adds or updates (matched by Roblox userId). Returns the stored account. */
   upsert(data) {
     let acc = data.userId ? this.findByUserId(data.userId) : null;
@@ -147,6 +181,7 @@ class Vault {
       for (const [k, v] of Object.entries(data)) {
         // Don't wipe user-entered info with empty values from a fresh login.
         if (v === undefined || v === '' || v === null) continue;
+        if (k === 'profileDir' && acc.profileDir) continue; // keep its browser (history, other logins)
         acc[k] = v;
       }
     } else {
@@ -216,6 +251,8 @@ class Vault {
     this.save();
   }
 }
+
+const sameName = (a, name) => !!name && String(a.username).toLowerCase() === String(name).toLowerCase();
 
 function randomTrackerId() {
   const r = (min, max) => Math.floor(Math.random() * (max - min)) + min;
