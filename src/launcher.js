@@ -9,34 +9,42 @@ function ps(script, env = {}) {
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   return new Promise((resolve, reject) => {
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-      { env: { ...process.env, ...env }, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+      { env: { ...process.env, ...env }, windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 20000 }, // never hang a launch on a stuck helper
       (err, stdout, stderr) => (err ? reject(new Error((stderr || err.message).trim())) : resolve(stdout.trim())));
   });
+}
+
+const versionsDir = () => path.join(process.env.LOCALAPPDATA || '', 'Roblox', 'Versions');
+
+/** Newest fully installed RobloxPlayerBeta.exe, or ''. */
+function newestPlayer(dir = versionsDir()) {
+  try {
+    return fs.readdirSync(dir)
+      .map(d => path.join(dir, d, 'RobloxPlayerBeta.exe'))
+      .filter(p => fs.existsSync(p) && fs.existsSync(path.join(path.dirname(p), 'RobloxPlayerBeta.dll')))
+      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0] || '';
+  } catch { return ''; }
 }
 
 /**
  * The command Windows runs for roblox-player: links. Respects Bloxstrap-style
  * launchers if the user installed one. Returns { exe, args } where args contains "%1".
- * Cached for the session (a registry lookup per launch is pure latency) - the
- * cache is dropped if the resolved exe disappears (e.g. Roblox updated).
+ * The registry lookup is cached (it's pure latency), but for a standard install
+ * the newest version on disk is picked on every launch: Roblox updates while the
+ * app is open and leaves the old version's folder behind.
  */
 let cachedHandler = null;
 async function getPlayerHandler() {
-  if (cachedHandler && fs.existsSync(cachedHandler.exe)) return cachedHandler;
-
-  const out = await ps(`(Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\\roblox-player\\shell\\open\\command' -ErrorAction SilentlyContinue).'(default)'`);
-  const m = out.match(/^"([^"]+)"\s*(.*)$/) || out.match(/^(\S+)\s*(.*)$/);
-  if (m && fs.existsSync(m[1])) return (cachedHandler = { exe: m[1], args: m[2] || '%1' });
-
-  // Fallback: newest RobloxPlayerBeta.exe in the standard install folder.
-  const versions = path.join(process.env.LOCALAPPDATA || '', 'Roblox', 'Versions');
-  if (fs.existsSync(versions)) {
-    const candidates = fs.readdirSync(versions)
-      .map(d => path.join(versions, d, 'RobloxPlayerBeta.exe'))
-      .filter(p => fs.existsSync(p))
-      .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    if (candidates[0]) return (cachedHandler = { exe: candidates[0], args: '%1' });
+  if (!cachedHandler || !fs.existsSync(cachedHandler.exe)) {
+    cachedHandler = null;
+    const out = await ps(`(Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\\roblox-player\\shell\\open\\command' -ErrorAction SilentlyContinue).'(default)'`).catch(() => '');
+    const m = out.match(/^"([^"]+)"\s*(.*)$/) || out.match(/^(\S+)\s*(.*)$/);
+    if (m && fs.existsSync(m[1])) cachedHandler = { exe: m[1], args: m[2] || '%1' };
   }
+  const standard = !cachedHandler || cachedHandler.exe.toLowerCase().startsWith(versionsDir().toLowerCase() + path.sep);
+  const newest = standard ? newestPlayer() : '';
+  if (newest) return { exe: newest, args: cachedHandler?.args || '%1' };
+  if (cachedHandler) return cachedHandler;
   throw new Error('Roblox is not installed (no roblox-player handler found). Install Roblox from roblox.com first.');
 }
 
@@ -82,8 +90,13 @@ async function launchUri(uri) {
   if (!tokens.some(t => t.includes('%1'))) tokens.push('%1');
   const argv = tokens.map(t => t.replace('%1', uri));
   const child = spawn(exe, argv, { detached: true, stdio: 'ignore', windowsHide: false });
-  child.on('error', e => console.error('Failed to start Roblox:', e.message));
+  await new Promise((resolve, reject) => {
+    child.once('spawn', resolve);
+    child.once('error', e => { cachedHandler = null; reject(new Error(`Windows could not start Roblox (${e.code || e.message})`)); });
+  });
   child.unref();
+  // false for Bloxstrap-style launchers, which take their time to start Roblox.
+  return { direct: /^RobloxPlayerBeta\.exe$/i.test(path.basename(exe)) };
 }
 
 /** Kills Roblox clients that were started for this browserTrackerId. */
@@ -155,19 +168,19 @@ $out -join "\`n"`);
 }
 
 /**
- * Closes Roblox tray instances (Roblox 0.751+ restarts itself as
- * `--launch-to-tray` when a client quits, and that process just sits in the
- * background),
- * and reports clients showing an "Authentication Failed" error box (left open
- * so you can read it; the caller closes the process once you click OK).
- * Returns { tray: count closed, authBox: [pids] }. The slow command-line scan
- * only runs when some Roblox process has no visible window.
+ * One look at everything Roblox is running:
+ * { updating, procs: [{ pid, hasWindow, authBox, tray, startMs }] }.
+ * "tray" = started as `--launch-to-tray`: Roblox 0.751+ starts a background copy
+ * of itself when a client quits. The slow command-line scan only runs when some
+ * Roblox process has no visible window. Rejects if the look fails.
  */
-async function cleanupRobloxLeftovers() {
+async function snapshotRoblox() {
   const out = await ps(`
 $ProgressPreference='SilentlyContinue'
+$upd = @(Get-Process RobloxPlayerInstaller -ErrorAction SilentlyContinue).Count
+"U|$upd"
 $procs = @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)
-if (-not $procs.Count) { return }
+if (-not $procs.Count) { exit 0 }
 Add-Type @"
 using System;using System.Text;using System.Runtime.InteropServices;
 public class RamCl {
@@ -179,7 +192,7 @@ public class RamCl {
 }
 "@ -ErrorAction SilentlyContinue
 $ids = @{}; foreach ($p in $procs) { $ids[[int]$p.Id] = $true }
-$vis = @{}; $bad = @{}
+$vis = @{}; $bad = @{}; $tray = @{}
 $cb = [RamCl+EnumWindowsProc]{ param($h,$l)
   if ([RamCl]::IsWindowVisible($h)) {
     $procId = 0; [RamCl]::GetWindowThreadProcessId($h, [ref]$procId) | Out-Null
@@ -193,13 +206,66 @@ $cb = [RamCl+EnumWindowsProc]{ param($h,$l)
   return $true
 }
 [RamCl]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
-$tray = 0
 if (@($procs | Where-Object { -not $vis.ContainsKey([int]$_.Id) }).Count) {
-  Get-CimInstance Win32_Process -Filter "Name='RobloxPlayerBeta.exe'" | Where-Object { $_.CommandLine -match '--launch-to-tray' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $tray++ }
+  Get-CimInstance Win32_Process -Filter "Name='RobloxPlayerBeta.exe'" | Where-Object { $_.CommandLine -match '--launch-to-tray' } | ForEach-Object { $tray[[int]$_.ProcessId] = $true }
 }
-"{0}|{1}" -f $tray, (@($bad.Keys) -join ',')`);
-  const [tray, boxes] = String(out).trim().split('|');
-  return { tray: Number(tray) || 0, authBox: String(boxes || '').split(',').filter(Boolean).map(Number) };
+foreach ($p in $procs) {
+  $ms = 0; try { $ms = ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds() } catch { }
+  "P|{0}|{1}|{2}|{3}|{4}" -f $p.Id, [int]$vis.ContainsKey([int]$p.Id), [int]$bad.ContainsKey([int]$p.Id), [int]$tray.ContainsKey([int]$p.Id), $ms
+}
+exit 0`);
+  const snap = { updating: false, procs: [] };
+  for (const line of out.split('\n')) {
+    const f = line.trim().split('|');
+    if (f[0] === 'U') snap.updating = Number(f[1]) > 0;
+    if (f[0] === 'P') snap.procs.push({ pid: Number(f[1]), hasWindow: f[2] === '1', authBox: f[3] === '1', tray: f[4] === '1', startMs: Number(f[5]) || 0 });
+  }
+  return snap;
+}
+
+/**
+ * Has this background copy picked up a game? When you launch while one exists,
+ * Roblox hands the game to it and it becomes a normal client (its command line
+ * still says --launch-to-tray). Its own session log says so before the window
+ * shows up. Killing it then is what made launches silently vanish.
+ */
+function trayTookLaunch(startMs, dir = path.join(process.env.LOCALAPPDATA || '', 'Roblox', 'logs')) {
+  if (!startMs) return false;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const m = name.match(/_(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z_Player_/);
+      if (!m || /CrashHandler/.test(name)) continue;
+      const at = Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+      if (at < startMs - 2000 || at > startMs + 15000) continue;
+      const head = Buffer.alloc(256 * 1024);
+      const fd = fs.openSync(path.join(dir, name), 'r');
+      let n = 0;
+      try { n = fs.readSync(fd, head, 0, head.length, 0); } finally { fs.closeSync(fd); }
+      const text = head.toString('utf8', 0, n);
+      if (text.includes('AppState/TrayMode') && /web launch, websiteBTId|User open main window/.test(text)) return true;
+    }
+  } catch { /* no logs -> treat as idle */ }
+  return false;
+}
+
+/** Background copies that are safe to close: no window, and no game handed to them. */
+function idleTrays(procs, tookLaunch = trayTookLaunch) {
+  return procs.filter(p => p.tray && !p.hasWindow && !tookLaunch(p.startMs));
+}
+
+const isAlive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+/**
+ * Closes Roblox's idle background copies and returns what's left:
+ * { closed, updating, procs }. Clients showing an "Authentication Failed" box
+ * are left open (procs[].authBox) so you can read it.
+ */
+async function cleanupRobloxLeftovers() {
+  const snap = await snapshotRoblox();
+  const idle = idleTrays(snap.procs);
+  for (const p of idle) { try { process.kill(p.pid); } catch { /* already gone */ } }
+  for (let i = 0; i < 20 && idle.some(p => isAlive(p.pid)); i++) await new Promise(r => setTimeout(r, 50));
+  return { closed: idle.length, updating: snap.updating, procs: snap.procs.filter(p => !idle.includes(p)) };
 }
 
 /** Force-kill the given process ids. */
@@ -445,6 +511,10 @@ module.exports = {
   closeClientsFor,
   countRobloxClients,
   listRobloxProcesses,
+  snapshotRoblox,
+  idleTrays,
+  trayTookLaunch,
+  newestPlayer,
   cleanupRobloxLeftovers,
   killProcesses,
   listRobloxWindows,

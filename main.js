@@ -321,8 +321,9 @@ function startAuthWatch(ms) {
     busy = true;
     try {
       const r = await launcher.cleanupRobloxLeftovers();
-      const showing = new Set(r.authBox);
-      noteAuthBoxes(r.authBox);
+      const boxes = r.procs.filter(p => p.authBox).map(p => p.pid);
+      const showing = new Set(boxes);
+      noteAuthBoxes(boxes);
       const closedBox = [...authBoxPids].filter(pid => !showing.has(pid)); // OK was clicked
       if (closedBox.length) {
         await launcher.killProcesses(closedBox);
@@ -355,9 +356,10 @@ function restartTimers() {
       try {
         // Roblox's own tray instances get closed right away (they never become a
         // game); "Authentication Failed" boxes are handed to the auth watcher.
-        const left = await launcher.cleanupRobloxLeftovers().catch(() => ({ tray: 0, authBox: [] }));
-        noteAuthBoxes(left.authBox);
-        if (left.tray) log(`Closed ${left.tray} Roblox background tray process${left.tray > 1 ? 'es' : ''}`);
+        // A background copy that picked up a game is a real client: left alone.
+        const left = await launcher.cleanupRobloxLeftovers().catch(() => ({ closed: 0, procs: [] }));
+        noteAuthBoxes(left.procs.filter(p => p.authBox).map(p => p.pid));
+        if (left.closed) log(`Closed ${left.closed} Roblox background tray process${left.closed > 1 ? 'es' : ''}`);
         const procs = await launcher.listRobloxProcesses();
         const alive = new Set(procs.map(p => p.pid));
         for (const pid of [...seenWithWindow]) if (!alive.has(pid)) seenWithWindow.delete(pid);
@@ -453,6 +455,39 @@ async function addRecentGame(placeId) {
   send('recent', recentGames);
 }
 
+// Did the launch really produce a client? 'open' | 'gone' (nothing came up, or it
+// died before showing a window) | 'stopped' (you pressed Stop).
+// untilWindow: keep watching until its window is there, not just the process.
+async function waitForClient(before, { untilWindow = false, patience = 12000, snapshot = launcher.snapshotRoblox, tick = 700 } = {}) {
+  let deadline = Date.now() + patience;
+  const hardStop = Date.now() + 240000;
+  let seen = false;
+  let looked = false;
+  let saidUpdating = false;
+  while (Date.now() < Math.min(deadline, hardStop)) {
+    if (joinCancel) return 'stopped';
+    await new Promise(r => setTimeout(r, tick));
+    const snap = await snapshot().catch(() => null);
+    if (!snap) continue;
+    looked = true;
+    if (snap.updating) {
+      // Roblox is installing an update first; it opens the game when that's done.
+      if (!saidUpdating) { log('Roblox is updating itself, the game opens after that'); saidUpdating = true; }
+      deadline = Date.now() + patience;
+      continue;
+    }
+    // Ignore the first moment of a new process: when a background copy takes over
+    // the game, the process we started exits again after about half a second.
+    const mine = snap.procs.filter(p => !before.has(p.pid) && (p.hasWindow || Date.now() - p.startMs >= 1500));
+    if (mine.some(p => p.hasWindow) || (mine.length && !untilWindow)) return 'open';
+    if (mine.length && !seen) { seen = true; deadline = Date.now() + 30000; } // running, still loading
+    if (seen && !snap.procs.some(p => !before.has(p.pid))) return 'gone';
+  }
+  // Running but no window yet (slow PC), or we couldn't look at all: never call
+  // that a failure, or the retry would open the game twice.
+  return seen || !looked ? 'open' : 'gone';
+}
+
 async function joinWith(acc, opts) {
   const client = clientFor(acc);
 
@@ -466,9 +501,6 @@ async function joinWith(acc, opts) {
     : Promise.resolve(0);
   const ticketP = client.getAuthTicket();
   ticketP.catch(() => {}); // avoid an unhandled rejection while it runs ahead; re-thrown at the await
-  // Roblox's background tray instance (0.751+) must not be around when a new
-  // client starts; it can grab the launch instead of a fresh client.
-  const trayP = launcher.cleanupRobloxLeftovers().catch(() => null);
 
   const launch = { browserTrackerId: acc.browserTrackerId };
 
@@ -499,29 +531,33 @@ async function joinWith(acc, opts) {
   }
 
   // Make sure the old client is gone before launching the new one.
-  const [closed] = await Promise.all([closeP, trayP]);
+  const closed = await closeP;
   if (closed) log(`${acc.username}: closed previous client`);
 
   launch.ticket = await ticketP; // re-throws here if the ticket fetch failed
-  const before = (await launcher.listRobloxProcesses().catch(() => [])).length;
-  await launcher.launchUri(launcher.buildLaunchUri(launch));
-  vault.update(acc.id, { lastUse: new Date().toISOString() });
-  log(`${acc.username}: launching`);
 
-  // Confirm the client actually opened. If Roblox is already running without the
-  // app holding the Multi-Roblox lock, the new client crashes in its
-  // single-instance guard (it never opens) - detect that and say so, instead of
-  // leaving "launching" on screen forever. Launches are sequential, so no other
-  // launch inflates the count during this window.
-  let opened = false;
-  for (let t = 0; t < 9000 && !joinCancel; t += 1000) {
-    await new Promise(r => setTimeout(r, 1000));
-    if ((await launcher.listRobloxProcesses().catch(() => [])).length > before) { opened = true; break; }
-  }
-  if (!opened && !joinCancel) {
-    const err = new Error('Roblox closed on launch (it was already running without Multi-Roblox). Click "Stop & Close All", make sure the Multi-Roblox pill is ON, then launch again.');
-    err.launchCrash = true;
-    throw err;
+  // Launch, check that a client really came up, and try once more if it didn't.
+  for (let attempt = 1; ; attempt++) {
+    // Right before starting (not earlier): a background copy left by a client you
+    // just closed would grab this launch instead of a fresh client.
+    const left = await launcher.cleanupRobloxLeftovers().catch(() => null);
+    const procs = left ? left.procs : await launcher.listRobloxProcesses().catch(() => []);
+    const before = new Set(procs.map(p => Number(p.pid)));
+    const { direct } = await launcher.launchUri(launcher.buildLaunchUri(launch));
+    vault.update(acc.id, { lastUse: new Date().toISOString() });
+    log(`${acc.username}: launching`);
+
+    const result = await waitForClient(before, { untilWindow: opts.untilWindow, patience: direct ? 12000 : 60000 });
+    if (result !== 'gone') break;
+    // Without the lock a second client can't stay open, so trying again is no use.
+    if (!launcher.isMultiRobloxOwned() && before.size) {
+      const err = new Error('Roblox closed on launch (it was already running without Multi-Roblox). Click "Stop & Close All", make sure the Multi-Roblox pill is ON, then launch again.');
+      err.launchCrash = true;
+      throw err;
+    }
+    if (!direct || attempt >= 2) throw new Error('Roblox closed before the game opened. Try Join Server again in a moment.');
+    log(`${acc.username}: Roblox didn't open, trying again`);
+    launch.ticket = await client.getAuthTicket(); // tickets only work once
   }
 
   // Watch closely for an "Authentication Failed" box for a bit, so the client is
@@ -573,7 +609,8 @@ async function ensureMultiRoblox() {
 async function grabLockIfClear() {
   if (!settings.multiRoblox) return;
   if (launcher.isMultiRobloxOwned()) return; // already own it - skip the process scan + respawn
-  const procs = await launcher.listRobloxProcesses().catch(() => [{}]);
+  // An idle background copy of Roblox must not keep us from taking the lock.
+  const { procs } = await launcher.cleanupRobloxLeftovers().catch(() => ({ procs: [{}] }));
   if (procs.length === 0) {
     launcher.disableMultiRoblox();
     await new Promise(r => setTimeout(r, 300));
@@ -1040,7 +1077,8 @@ function registerIpc() {
         }
         if (joinCancel) { log('Launch queue stopped.'); break; }
         try {
-          await joinWith(accounts[i], { placeId, jobId, followUser });
+          // The last (or only) one holds nobody up, so watch it until its window is there.
+          await joinWith(accounts[i], { placeId, jobId, followUser, untilWindow: i === accounts.length - 1 });
         } catch (e) {
           log(`${accounts[i].username}: ${e.message}`, 'error');
           if (e.status === 401) { vault.update(accounts[i].id, { valid: false }); pushAccounts(); }

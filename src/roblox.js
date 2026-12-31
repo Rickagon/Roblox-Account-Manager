@@ -45,7 +45,8 @@ class RobloxClient {
       headers = { ...headers, 'Content-Type': 'application/json' };
     }
 
-    const res = await fetch(url, { method, headers: h, body, redirect: 'manual' });
+    // Time out instead of hanging: a stuck request would leave a launch on "Launching…" forever.
+    const res = await fetch(url, { method, headers: h, body, redirect: 'manual', signal: AbortSignal.timeout(20000) });
     this._captureRotation(res);
 
     // Roblox hands out the CSRF token on a 403 for state-changing requests.
