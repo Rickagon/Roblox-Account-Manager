@@ -1277,6 +1277,29 @@ function buildTray() {
   tray.on('double-click', showWindow);
 }
 
+/**
+ * The app is already running. If that one is an older version in another folder
+ * (it lives in the tray, so people download the new one and only ever get the
+ * old window back), offer to close it and open this one instead.
+ */
+async function replaceOlderCopy() {
+  const old = await updater.otherCopyVersion(process.execPath);
+  if (!old || !isNewerVersion(app.getVersion(), old)) return;
+  const { response } = await dialog.showMessageBox({
+    type: 'question',
+    title: 'Roblox Account Manager',
+    message: 'The old version is still running',
+    detail: `Version ${old} is open in the background. Close it and open version ${app.getVersion()}? Your accounts stay.`,
+    buttons: [`Open version ${app.getVersion()}`, 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+  });
+  if (response !== 0) return;
+  if (await updater.closeOtherCopies(process.execPath)) { app.relaunch(); return; }
+  dialog.showErrorBox('Roblox Account Manager', "The old version couldn't be closed. Right-click its icon by the clock, click Quit, then open this one again.");
+}
+
 let openAfterKeepAlive = null; // args to reopen the app with after a keep-alive run
 
 // The daily background check starts at logon too, right when "run on startup"
@@ -1290,7 +1313,9 @@ if (KEEPALIVE_MODE) {
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
-  app.quit();
+  // Startup and background runs never ask anything, they just leave.
+  if (KEEPALIVE_MODE || STARTED_HIDDEN || !app.isPackaged) app.quit();
+  else app.whenReady().then(replaceOlderCopy).catch(e => console.error(e.message)).finally(() => app.quit());
 } else {
   app.on('second-instance', (_e, argv) => {
     if (argv.includes('--keepalive')) return; // app is already open, its own timer keeps sessions alive

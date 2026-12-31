@@ -136,4 +136,34 @@ function takeResult(file) {
   } catch { return null; }
 }
 
-module.exports = { makeWorkDir, download, startInstall, takeResult };
+// Copies of this app running from another folder. The other "Roblox Account
+// Manager" (ic3w0lf's) has the same exe name but no app.asar, so it never matches.
+const FIND_OTHERS = `$ErrorActionPreference = 'SilentlyContinue'
+$others = Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($env:RAM_EXE)) | Where-Object {
+  $_.Path -and $_.Path -ne $env:RAM_EXE -and (Test-Path -LiteralPath (Join-Path (Split-Path $_.Path) 'resources\\app.asar')) }
+`;
+
+function runPs(script, exe) {
+  return new Promise((resolve, reject) => {
+    execFile(PWSH, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      { windowsHide: true, timeout: 30000, env: { ...process.env, RAM_EXE: exe } },
+      (err, out, stderr) => (err ? reject(new Error((stderr || err.message).trim().slice(0, 200))) : resolve(out.trim())));
+  });
+}
+
+/** Version of the copy that is running from another folder, or '' if there is none. */
+function otherCopyVersion(exe) {
+  return runPs(`${FIND_OTHERS}@($others | ForEach-Object { [Diagnostics.FileVersionInfo]::GetVersionInfo($_.Path).ProductVersion })[0]
+exit 0`, exe);
+}
+
+/** Closes the copies running from another folder. True once they are gone. */
+async function closeOtherCopies(exe) {
+  const left = await runPs(`${FIND_OTHERS}$others | Stop-Process -Force
+$others | Wait-Process -Timeout 10
+@($others | Where-Object { -not $_.HasExited }).Count
+exit 0`, exe);
+  return left === '0';
+}
+
+module.exports = { makeWorkDir, download, startInstall, takeResult, otherCopyVersion, closeOtherCopies };
