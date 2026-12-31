@@ -218,7 +218,9 @@ class RobloxClient {
     const ticket = res.headers.get('rbx-authentication-ticket');
     if (!ticket) {
       const text = await res.text().catch(() => '');
-      throw new Error(`Could not get launch ticket (${res.status}) ${text.slice(0, 200)}`);
+      const err = new Error(`Could not get launch ticket (${res.status}) ${text.slice(0, 200)}`);
+      err.status = res.status;
+      throw err;
     }
     return ticket;
   }

@@ -506,6 +506,18 @@ async function waitForClient(before, { untilWindow = false, patience = 12000, sn
   return seen || !looked ? 'open' : 'gone';
 }
 
+/**
+ * What to show when a launch failed. Roblox words a dead login differently per
+ * request ("User must be authenticated to use 'Server' links"), so ask it
+ * directly whether the login still works and say that instead.
+ */
+async function joinErrorText(acc, e) {
+  if (e.status !== 401) return e.message;
+  const alive = await checkAccount(acc, true); // marks it expired if it is
+  pushAccounts();
+  return alive === false ? 'login expired. Right-click the account and pick "Log in again", then join.' : e.message;
+}
+
 async function joinWith(acc, opts) {
   const client = clientFor(acc);
 
@@ -1099,8 +1111,7 @@ function registerIpc() {
           // The last (or only) one holds nobody up, so watch it until its window is there.
           await joinWith(accounts[i], { placeId, jobId, followUser, untilWindow: i === accounts.length - 1 });
         } catch (e) {
-          log(`${accounts[i].username}: ${e.message}`, 'error');
-          if (e.status === 401) { vault.update(accounts[i].id, { valid: false }); pushAccounts(); }
+          log(`${accounts[i].username}: ${await joinErrorText(accounts[i], e)}`, 'error');
           // A single-instance crash will hit every remaining account too - stop
           // the batch so the user isn't spammed, and point them at the one fix.
           if (e.launchCrash) { joinCancel = true; log('Stopped the queue. Hit Stop & Close All, confirm Multi-Roblox is ON (green), then launch again.', 'error'); }
