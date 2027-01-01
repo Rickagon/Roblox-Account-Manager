@@ -15,6 +15,9 @@ function sleepSync(ms) {
   catch { const end = Date.now() + ms; while (Date.now() < end) { /* fallback */ } }
 }
 
+// Changes that can be written together a bit later; everything else is saved right away.
+const MINOR = new Set(['lastChecked', 'lastUse', 'moderation', 'avatarUrl']);
+
 class Vault {
   constructor(dir) {
     this.file = path.join(dir, 'accounts.dat');
@@ -128,17 +131,22 @@ class Vault {
     this._dirty = false;
   }
 
-  /** Debounced save so cookie rotations during a batch don't hammer the disk. */
-  save() {
+  /**
+   * Debounced save so cookie rotations during a batch don't hammer the disk.
+   * `minor`: nothing that hurts to lose (times, strikes), so it can wait for more.
+   */
+  save(minor = false) {
     this._dirty = true;
-    if (this._saveTimer) return;
+    if (this._saveTimer && (minor || !this._minorSave)) return;
+    clearTimeout(this._saveTimer); // something important came in: don't wait for the slow one
+    this._minorSave = minor;
     this._saveTimer = setTimeout(() => {
       try { this.saveNow(); }
       catch (e) { // e.g. file briefly locked by a virus scan: keep it pending, try again
         console.error('Saving accounts failed, retrying:', e.message);
         this._saveTimer = setTimeout(() => { this._saveTimer = null; this.save(); }, 5000);
       }
-    }, 500);
+    }, minor ? 30000 : 500);
   }
 
   /** Flush a pending save immediately (used on quit). No-op if nothing changed. */
@@ -225,8 +233,9 @@ class Vault {
   update(id, patch) {
     const acc = this.get(id);
     if (!acc) return null;
+    const changed = Object.keys(patch).filter(k => JSON.stringify(acc[k]) !== JSON.stringify(patch[k]));
     Object.assign(acc, patch);
-    this.save();
+    if (changed.length) this.save(changed.every(k => MINOR.has(k)));
     return acc;
   }
 

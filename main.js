@@ -447,10 +447,10 @@ function restartTimers() {
         // Roblox's own tray instances get closed right away (they never become a
         // game); "Authentication Failed" boxes are handed to the auth watcher.
         // A background copy that picked up a game is a real client: left alone.
-        const left = await launcher.cleanupRobloxLeftovers().catch(() => ({ closed: 0, procs: [] }));
+        const left = await launcher.cleanupRobloxLeftovers();
         noteAuthBoxes(left.procs.filter(p => p.authBox).map(p => p.pid));
         if (left.closed) log(`Closed ${left.closed} Roblox background tray process${left.closed > 1 ? 'es' : ''}`);
-        const procs = await launcher.listRobloxProcesses();
+        const procs = left.procs.map(p => ({ pid: String(p.pid), hasWindow: p.hasWindow }));
         const alive = new Set(procs.map(p => p.pid));
         for (const pid of [...seenWithWindow]) if (!alive.has(pid)) seenWithWindow.delete(pid);
         for (const pid of [...windowlessSince.keys()]) if (!alive.has(pid)) windowlessSince.delete(pid);
@@ -735,13 +735,18 @@ function startWindowLabeler() {
     busy = true;
     try {
       if (settings.labelWindows === false) return;
-      const wins = await launcher.getWindowAccounts(); // [{ hwnd, tracker }]
+      const wins = await launcher.getWindowAccounts(); // [{ hwnd, tracker, title }]
       const apply = {};
+      let known = 0;
       for (const w of wins) {
         const acc = vault.accounts.find(a => String(a.browserTrackerId) === String(w.tracker));
-        if (acc) apply[w.hwnd] = acc.username;
+        if (!acc) continue;
+        known++;
+        // Leave the "Authentication Failed" box alone, its title is how it's recognized.
+        if (w.title !== acc.username && !/Authentication Failed/.test(w.title)) apply[w.hwnd] = acc.username;
       }
-      if (Object.keys(apply).length) { await launcher.applyWindowTitles(apply); windowLabelMisses = 0; }
+      if (Object.keys(apply).length) await launcher.applyWindowTitles(apply);
+      if (known) windowLabelMisses = 0;
       else {
         // No matchable windows a few times in a row -> nothing to label, stop.
         const any = await launcher.listRobloxWindows().catch(() => []);

@@ -1,18 +1,10 @@
 // Starting Roblox clients: finding the player, building the roblox-player: URI,
 // multi-instance, and closing an account's previous client.
 
-const { execFile, spawn } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-
-function ps(script, env = {}) {
-  const encoded = Buffer.from(script, 'utf16le').toString('base64');
-  return new Promise((resolve, reject) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-      { env: { ...process.env, ...env }, windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 20000 }, // never hang a launch on a stuck helper
-      (err, stdout, stderr) => (err ? reject(new Error((stderr || err.message).trim())) : resolve(stdout.trim())));
-  });
-}
+const { ps } = require('./helper');
 
 const versionsDir = () => path.join(process.env.LOCALAPPDATA || '', 'Roblox', 'Versions');
 
@@ -101,15 +93,11 @@ async function launchUri(uri) {
 
 /** Kills Roblox clients that were started for this browserTrackerId. */
 async function closeClientsFor(browserTrackerId) {
-  // Fast guard first: Get-Process is near-instant, Get-CimInstance Win32_Process
-  // (needed for the command line) is slow (~1s). If no Roblox is running there's
-  // nothing to close, so skip the CIM scan entirely - both in one spawn.
   const out = await ps(`
-$ProgressPreference='SilentlyContinue'
-if (-not (Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)) { return }
-Get-CimInstance Win32_Process -Filter "Name='RobloxPlayerBeta.exe'" |
-  Where-Object { $_.CommandLine -match ('(-b\\s+|browsertrackerid[:=])' + $env:TRACKER + '\\b') } |
-  ForEach-Object { $_.ProcessId }`, { TRACKER: String(browserTrackerId) });
+$procs = @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)
+if (-not $procs.Count) { return }
+$cmd = Get-RobloxCommand $procs
+$procs | Where-Object { $cmd[[int]$_.Id] -match ('(-b\\s+|browsertrackerid[:=])' + $env:TRACKER + '\\b') } | ForEach-Object { $_.Id }`, { TRACKER: String(browserTrackerId) });
   const pids = out.split(/\s+/).filter(Boolean).map(Number);
   for (const pid of pids) {
     try { process.kill(pid); } catch { /* already gone */ }
@@ -122,17 +110,11 @@ async function countRobloxClients() {
   // Count only clients that actually have a window. A Roblox process lingers for
   // a while after you close its window, so counting all of them would keep the
   // limit "full" long after you've closed clients.
-  const out = await ps(`$ProgressPreference='SilentlyContinue'; @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }).Count`);
+  const out = await ps(`@(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }).Count`);
   const m = String(out).match(/\d+/);
   return m ? Number(m[0]) : 0;
 }
 
-/**
- * Force-kill Roblox clients whose window is gone but whose process is still
- * running (what happens when you X out and Roblox fails to exit). Spares clients
- * younger than minAgeSec so ones still loading (no window yet) aren't killed.
- * Returns how many it killed.
- */
 /**
  * All RobloxPlayerBeta processes -> [{ pid, hasWindow }]. hasWindow means the
  * process has a VISIBLE top-level window right now - not just a MainWindowHandle,
@@ -142,25 +124,10 @@ async function countRobloxClients() {
  */
 async function listRobloxProcesses() {
   const out = await ps(`
-$ProgressPreference='SilentlyContinue'
-Add-Type @"
-using System;using System.Runtime.InteropServices;
-public class RamLP {
- [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
- [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
- [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
- public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
-}
-"@ -ErrorAction SilentlyContinue
-$vis = @{}
-$cb = [RamLP+EnumWindowsProc]{ param($h,$l)
-  if ([RamLP]::IsWindowVisible($h)) { $procId = 0; [RamLP]::GetWindowThreadProcessId($h, [ref]$procId) | Out-Null; $vis[[int]$procId] = $true }
-  return $true
-}
-[RamLP]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
-$out = New-Object System.Collections.ArrayList
-Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue | ForEach-Object { $has = 0; if ($vis.ContainsKey([int]$_.Id)) { $has = 1 }; [void]$out.Add(("{0}\`t{1}" -f $_.Id, $has)) }
-$out -join "\`n"`);
+$procs = @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)
+if (-not $procs.Count) { return }
+$vis = @{}; foreach ($w in [RamWin]::List([int[]]$procs.Id)) { $vis[[int]$w.Pid] = $true }
+foreach ($p in $procs) { "{0}\`t{1}" -f $p.Id, [int]$vis.ContainsKey([int]$p.Id) }`);
   return String(out).split('\n').map(l => l.trim()).filter(Boolean).map(l => {
     const [pid, w] = l.split('\t');
     return { pid, hasWindow: w === '1' };
@@ -176,44 +143,24 @@ $out -join "\`n"`);
  */
 async function snapshotRoblox() {
   const out = await ps(`
-$ProgressPreference='SilentlyContinue'
 $upd = @(Get-Process RobloxPlayerInstaller -ErrorAction SilentlyContinue).Count
 "U|$upd"
 $procs = @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)
-if (-not $procs.Count) { exit 0 }
-Add-Type @"
-using System;using System.Text;using System.Runtime.InteropServices;
-public class RamCl {
- [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
- [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
- [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
- [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
- public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
-}
-"@ -ErrorAction SilentlyContinue
-$ids = @{}; foreach ($p in $procs) { $ids[[int]$p.Id] = $true }
+if (-not $procs.Count) { return }
 $vis = @{}; $bad = @{}; $tray = @{}
-$cb = [RamCl+EnumWindowsProc]{ param($h,$l)
-  if ([RamCl]::IsWindowVisible($h)) {
-    $procId = 0; [RamCl]::GetWindowThreadProcessId($h, [ref]$procId) | Out-Null
-    if ($ids.ContainsKey([int]$procId)) {
-      $vis[[int]$procId] = $true
-      $sb = New-Object System.Text.StringBuilder 256
-      [RamCl]::GetWindowText($h, $sb, 256) | Out-Null
-      if ($sb.ToString() -match 'Authentication Failed') { $bad[[int]$procId] = $true }
-    }
-  }
-  return $true
+foreach ($w in [RamWin]::List([int[]]$procs.Id)) {
+  $vis[[int]$w.Pid] = $true
+  if ($w.Title -match 'Authentication Failed') { $bad[[int]$w.Pid] = $true }
 }
-[RamCl]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
-if (@($procs | Where-Object { -not $vis.ContainsKey([int]$_.Id) }).Count) {
-  Get-CimInstance Win32_Process -Filter "Name='RobloxPlayerBeta.exe'" | Where-Object { $_.CommandLine -match '--launch-to-tray' } | ForEach-Object { $tray[[int]$_.ProcessId] = $true }
+$hidden = @($procs | Where-Object { -not $vis.ContainsKey([int]$_.Id) })
+if ($hidden.Count) {
+  $cmd = Get-RobloxCommand $hidden
+  foreach ($p in $hidden) { if ($cmd[[int]$p.Id] -match '--launch-to-tray') { $tray[[int]$p.Id] = $true } }
 }
 foreach ($p in $procs) {
   $ms = 0; try { $ms = ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds() } catch { }
   "P|{0}|{1}|{2}|{3}|{4}" -f $p.Id, [int]$vis.ContainsKey([int]$p.Id), [int]$bad.ContainsKey([int]$p.Id), [int]$tray.ContainsKey([int]$p.Id), $ms
-}
-exit 0`);
+}`);
   const snap = { updating: false, procs: [] };
   for (const line of out.split('\n')) {
     const f = line.trim().split('|');
@@ -275,7 +222,7 @@ async function cleanupRobloxLeftovers(gameClosed) {
 async function killProcesses(pids) {
   if (!pids || !pids.length) return;
   // Some of them may already be gone; that's fine, never throw for it.
-  await ps(`$ProgressPreference='SilentlyContinue'; Stop-Process -Id ${pids.map(Number).filter(Boolean).join(',')} -Force -ErrorAction SilentlyContinue; exit 0`).catch(() => {});
+  await ps(`Stop-Process -Id ${pids.map(Number).filter(Boolean).join(',')} -Force -ErrorAction SilentlyContinue`).catch(() => {});
 }
 
 // Each client we launch carries its account's browserTrackerId in its command
@@ -310,33 +257,9 @@ function robloxSessionNotes(sinceMs, dir = path.join(process.env.LOCALAPPDATA ||
 /** Visible top-level windows owned by RobloxPlayerBeta -> [{ hwnd, title }]. */
 async function listRobloxWindows() {
   const out = await ps(`
-$ProgressPreference='SilentlyContinue'
-Add-Type @"
-using System;using System.Text;using System.Runtime.InteropServices;
-public class RamEnum {
- [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
- [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
- [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
- [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
- public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
-}
-"@ -ErrorAction SilentlyContinue
-$lines = New-Object System.Collections.ArrayList
-$cb = [RamEnum+EnumWindowsProc]{ param($h,$l)
-  if ([RamEnum]::IsWindowVisible($h)) {
-    $procId = 0
-    [RamEnum]::GetWindowThreadProcessId($h, [ref]$procId) | Out-Null
-    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
-    if ($p -and $p.ProcessName -eq 'RobloxPlayerBeta') {
-      $sb = New-Object System.Text.StringBuilder 256
-      [RamEnum]::GetWindowText($h, $sb, 256) | Out-Null
-      [void]$lines.Add(("{0}\`t{1}" -f ([Int64]$h), $sb.ToString()))
-    }
-  }
-  return $true
-}
-[RamEnum]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
-$lines -join "\`n"`);
+$procs = @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)
+if (-not $procs.Count) { return }
+foreach ($w in [RamWin]::List([int[]]$procs.Id)) { "{0}\`t{1}" -f $w.Hwnd, $w.Title }`);
   return String(out).split('\n').map(l => l.trim()).filter(Boolean).map(l => {
     const i = l.indexOf('\t');
     return i === -1 ? { hwnd: l, title: '' } : { hwnd: l.slice(0, i), title: l.slice(i + 1) };
@@ -347,99 +270,43 @@ $lines -join "\`n"`);
 async function applyWindowTitles(map) {
   if (!map || !Object.keys(map).length) return;
   await ps(`
-$ProgressPreference='SilentlyContinue'
-Add-Type @"
-using System;using System.Runtime.InteropServices;
-public class RamSet { [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowText(IntPtr h, string t); }
-"@ -ErrorAction SilentlyContinue
 $m = $env:RAM_TITLES | ConvertFrom-Json
-foreach ($prop in $m.PSObject.Properties) {
-  [RamSet]::SetWindowText([IntPtr][Int64]$prop.Name, [string]$prop.Value) | Out-Null
-}`, { RAM_TITLES: JSON.stringify(map) });
+foreach ($prop in $m.PSObject.Properties) { [void][RamWin]::SetWindowText([IntPtr][Int64]$prop.Name, [string]$prop.Value) }`, { RAM_TITLES: JSON.stringify(map) });
 }
 
 /**
  * Map each visible Roblox game window to the browserTrackerId of the account
  * running it, read straight from the client's command line (every client we
- * launch carries "browsertrackerid:<id>"). Returns [{hwnd, tracker}]. This is
+ * launch carries "browsertrackerid:<id>"). Returns [{hwnd, tracker, title}]. This is
  * exact and unique per account - no start-time guessing, so two clients that
  * launch in the same second can't be mislabelled as each other.
  */
 async function getWindowAccounts() {
   const out = await ps(`
-$ProgressPreference='SilentlyContinue'
-Add-Type @"
-using System;using System.Runtime.InteropServices;
-public class RamWA {
- [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
- [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
- [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
- public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
-}
-"@ -ErrorAction SilentlyContinue
-
-$wins = New-Object System.Collections.ArrayList
-$cb = [RamWA+EnumWindowsProc]{ param($h,$l)
-  if ([RamWA]::IsWindowVisible($h)) {
-    $procId = 0
-    [RamWA]::GetWindowThreadProcessId($h, [ref]$procId) | Out-Null
-    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
-    if ($p -and $p.ProcessName -eq 'RobloxPlayerBeta') { [void]$wins.Add([pscustomobject]@{ hwnd=[Int64]$h; procId=$procId }) }
-  }
-  return $true
-}
-[RamWA]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
-if ($wins.Count -eq 0) { return }
-
-$cmd = @{}
-Get-CimInstance Win32_Process -Filter "Name='RobloxPlayerBeta.exe'" | ForEach-Object {
-  $cmd[[int]$_.ProcessId] = $_.CommandLine
-}
-
-$lines = New-Object System.Collections.ArrayList
+$procs = @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)
+if (-not $procs.Count) { return }
+$wins = [RamWin]::List([int[]]$procs.Id)
+if (-not $wins.Count) { return }
+$cmd = Get-RobloxCommand $procs
 foreach ($w in $wins) {
-  $cl = $cmd[[int]$w.procId]
-  if (-not $cl) { continue }
-  $tid = $null
+  $cl = $cmd[[int]$w.Pid]; $tid = $null
   if ($cl -match 'browsertrackerid[:=](\\d+)') { $tid = $matches[1] }
   elseif ($cl -match '-b\\s+(\\d+)') { $tid = $matches[1] }
-  if ($tid) { [void]$lines.Add(("{0}\`t{1}" -f $w.hwnd, $tid)) }
-}
-$lines -join "\`n"`);
-  return String(out).split('\n').map(l => l.trim()).filter(Boolean).map(l => {
-    const i = l.indexOf('\t');
-    return i === -1 ? null : { hwnd: l.slice(0, i), tracker: l.slice(i + 1) };
-  }).filter(Boolean);
+  if ($tid) { "{0}\`t{1}\`t{2}" -f $w.Hwnd, $tid, $w.Title }
+}`);
+  return String(out).split('\n').filter(Boolean).map(l => {
+    const [hwnd, tracker, ...title] = l.replace(/\r$/, '').split('\t');
+    return { hwnd, tracker, title: title.join('\t') };
+  });
 }
 
 /** Tile every visible Roblox window into a grid across the primary monitor. */
 async function arrangeWindows() {
   const out = await ps(`
-$ProgressPreference='SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
-Add-Type @"
-using System;using System.Runtime.InteropServices;
-public class RamArr {
- [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
- [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
- [DllImport("user32.dll")] public static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
- [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
- [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
- public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
-}
-"@ -ErrorAction SilentlyContinue
-
-$wins = New-Object System.Collections.ArrayList
-$cb = [RamArr+EnumWindowsProc]{ param($h,$l)
-  if ([RamArr]::IsWindowVisible($h)) {
-    $procId = 0
-    [RamArr]::GetWindowThreadProcessId($h, [ref]$procId) | Out-Null
-    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
-    if ($p -and $p.ProcessName -eq 'RobloxPlayerBeta') { [void]$wins.Add([Int64]$h) }
-  }
-  return $true
-}
-[RamArr]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
+$procs = @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)
+if (-not $procs.Count) { return 0 }
+$wins = @([RamWin]::List([int[]]$procs.Id) | ForEach-Object { $_.Hwnd })
 $n = $wins.Count
 if ($n -eq 0) { return 0 }
 $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -452,8 +319,8 @@ for ($i=0; $i -lt $n; $i++) {
   $row = [int][math]::Floor($i / $cols)
   $x = $wa.X + $col * $cw
   $y = $wa.Y + $row * $ch
-  [RamArr]::ShowWindow([IntPtr][Int64]$wins[$i], 9) | Out-Null
-  [RamArr]::MoveWindow([IntPtr][Int64]$wins[$i], [int]$x, [int]$y, [int]$cw, [int]$ch, $true) | Out-Null
+  [void][RamWin]::ShowWindow([IntPtr][Int64]$wins[$i], 9)
+  [void][RamWin]::MoveWindow([IntPtr][Int64]$wins[$i], [int]$x, [int]$y, [int]$cw, [int]$ch, $true)
 }
 $n`);
   const m = String(out).match(/\d+/);
@@ -533,11 +400,12 @@ function isMultiRobloxEnabled() {
 async function isLockHeld() {
   const out = await ps(`
 $m = $null
-if (-not [System.Threading.Mutex]::TryOpenExisting('ROBLOX_singletonMutex', [ref]$m)) { 'FREE'; exit 0 }
+if (-not [System.Threading.Mutex]::TryOpenExisting('ROBLOX_singletonMutex', [ref]$m)) { 'FREE'; return }
 $got = $false
 try { $got = $m.WaitOne(0) } catch { $got = $true }
-if ($got) { $m.ReleaseMutex(); 'FREE' } else { 'HELD' }
-exit 0`);
+if ($got) { $m.ReleaseMutex() }
+$m.Dispose() # the helper stays open: an open handle would keep the lock's name taken
+if ($got) { 'FREE' } else { 'HELD' }`);
   return !out.includes('FREE');
 }
 
