@@ -28,6 +28,7 @@ const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const RECENT_FILE = path.join(DATA_DIR, 'recent-games.json');
 const LAUNCH_ERRORS_FILE = path.join(DATA_DIR, 'launch-errors.txt');
+const OPEN_GAMES_FILE = path.join(DATA_DIR, 'open-games.json');
 const UPDATE_RESULT_FILE = path.join(DATA_DIR, 'update-result.json');
 const DEFAULT_RAM_DIR = path.join(app.getPath('downloads'), 'Roblox.Account.Manager.3.6.1', 'Roblox Account Manager');
 
@@ -411,8 +412,12 @@ function startAuthWatch(ms) {
       noteAuthBoxes(boxes);
       const closedBox = [...authBoxPids].filter(pid => !showing.has(pid)); // OK was clicked
       if (closedBox.length) {
-        await launcher.killProcesses(closedBox);
-        closedBox.forEach(pid => { authBoxPids.delete(pid); seenWithWindow.delete(String(pid)); });
+        const killed = await launcher.killProcesses(closedBox);
+        for (const pid of closedBox) {
+          authBoxPids.delete(pid);
+          if (killed.includes(pid)) seenWithWindow.delete(String(pid));
+          else { seenWithWindow.add(String(pid)); windowlessSince.set(String(pid), Date.now()); } // can't go yet: the timer below keeps trying
+        }
       }
       if (!authBoxPids.size && Date.now() > authWatchUntil) { clearInterval(authWatchTimer); authWatchTimer = null; }
     } catch { /* transient */ } finally { busy = false; }
@@ -450,8 +455,7 @@ function restartTimers() {
         const left = await launcher.cleanupRobloxLeftovers();
         noteAuthBoxes(left.procs.filter(p => p.authBox).map(p => p.pid));
         if (left.closed) log(`Closed ${left.closed} Roblox background tray process${left.closed > 1 ? 'es' : ''}`);
-        const procs = left.procs.map(p => ({ pid: String(p.pid), hasWindow: p.hasWindow, tray: p.tray }));
-        const gameRunning = procs.some(p => !p.tray);
+        const procs = left.procs.map(p => ({ pid: String(p.pid), hasWindow: p.hasWindow, idle: left.copies.includes(p) }));
         const alive = new Set(procs.map(p => p.pid));
         for (const pid of [...seenWithWindow]) if (!alive.has(pid)) seenWithWindow.delete(pid);
         for (const pid of [...windowlessSince.keys()]) if (!alive.has(pid)) windowlessSince.delete(pid);
@@ -463,20 +467,20 @@ function restartTimers() {
           if (seenWithWindow.has(p.pid)) {
             // Had a game window, now gone (X'd out) but the process lingered.
             if (!windowlessSince.has(p.pid)) windowlessSince.set(p.pid, now);
-            else if (p.tray && gameRunning) continue;
             else if (now - windowlessSince.get(p.pid) >= 20000) kill.push(p.pid); // window gone 20s+
           } else {
             // Never opened a window. Give it time to load; if it never shows one,
             // it's a stuck background instance eating resources -> close it.
-            if (p.tray && gameRunning) noWindowSince.delete(p.pid);
-            else if (!noWindowSince.has(p.pid)) noWindowSince.set(p.pid, now);
-            else if (now - noWindowSince.get(p.pid) >= 150000) kill.push(p.pid); // 2.5 min, never windowed
+            // A background copy is only kept while Roblox needs it for the next launch.
+            if (!noWindowSince.has(p.pid)) noWindowSince.set(p.pid, now);
+            else if (now - noWindowSince.get(p.pid) >= (p.idle ? 30000 : 150000)) kill.push(p.pid);
           }
         }
-        if (kill.length) {
-          await launcher.killProcesses(kill);
-          kill.forEach(pid => { seenWithWindow.delete(pid); windowlessSince.delete(pid); noWindowSince.delete(pid); });
-          log(`Closed ${kill.length} leftover Roblox client${kill.length > 1 ? 's' : ''} that didn't exit`);
+        const can = kill.filter(pid => !launcher.isNoted(left, Number(pid), kill.map(Number)));
+        if (can.length) {
+          const closed = (await launcher.killProcesses(can)).map(String);
+          closed.forEach(pid => { seenWithWindow.delete(pid); windowlessSince.delete(pid); noWindowSince.delete(pid); });
+          if (closed.length) log(`Closed ${closed.length} leftover Roblox client${closed.length > 1 ? 's' : ''} that didn't exit`);
         }
       } catch { /* transient */ } finally { busy = false; }
     }, 10000);
@@ -552,13 +556,18 @@ async function addRecentGame(placeId) {
 // died before showing a window) | 'stuck' (see stuckError) | 'stopped' (you pressed Stop).
 // untilWindow: keep watching until its window is there, not just the process.
 // before: what was running at launch, pid -> { hasWindow, tray }.
+// A background copy of Roblox can open the game instead of the client we started;
+// onCopy gets that copy, because nothing else says which account it is.
 // hitDeadCopy: did Roblox's own log say this launch went to a background copy that's gone?
-async function waitForClient(before, { untilWindow = false, patience = 12000, snapshot = launcher.snapshotRoblox, tick = 700, hitDeadCopy = () => false } = {}) {
+async function waitForClient(before, { untilWindow = false, patience = 12000, snapshot = launcher.snapshotRoblox, tick = 700, hitDeadCopy = () => false, onCopy = () => {}, tookLaunch = launcher.trayTookLaunch } = {}) {
+  if ([...before.values()].some(p => p.tray)) patience = Math.max(patience, 30000);
   let deadline = Date.now() + patience;
   const hardStop = Date.now() + 240000;
   let seen = false;
   let looked = false;
   let saidUpdating = false;
+  let copies = [];
+  let running = false;
   while (Date.now() < Math.min(deadline, hardStop)) {
     if (joinCancel) return 'stopped';
     await new Promise(r => setTimeout(r, tick));
@@ -571,42 +580,87 @@ async function waitForClient(before, { untilWindow = false, patience = 12000, sn
       deadline = Date.now() + patience;
       continue;
     }
+    copies = snap.procs.filter(p => p.tray);
+    const taken = snap.procs.find(p => p.copy && p.hasWindow && !before.get(p.pid)?.hasWindow);
+    if (taken) { onCopy(taken); return 'open'; }
     // Ignore the first moment of a new process: when a background copy takes over
-    // the game, the process we started exits again after about half a second.
-    const mine = snap.procs.filter(p => !before.has(p.pid) && (p.hasWindow || Date.now() - p.startMs >= 1500));
+    // the game, the process we started exits again after a few seconds.
+    const mine = snap.procs.filter(p => !before.has(p.pid) && !p.copy && (p.hasWindow || Date.now() - p.startMs >= 1500));
+    running = mine.length > 0;
     if (mine.some(p => p.hasWindow)) return 'open';
     if (hitDeadCopy()) return 'stuck';
-    if (mine.length && !untilWindow) return 'open';
+    // With a copy around, only a window tells who got the game. Two launches
+    // at once into the same copy would lose one of them.
+    if (mine.length && !untilWindow && !copies.length) return 'open';
     if (mine.length && !seen) { seen = true; deadline = Date.now() + 30000; } // running, still loading
-    if (seen && !snap.procs.some(p => !before.has(p.pid))) return 'gone';
+    if (seen && !copies.length && !snap.procs.some(p => !before.has(p.pid))) return 'gone';
   }
+  const late = copies.find(p => tookLaunch(p.startMs));
+  if (late) { onCopy(late); return 'open'; }
   // Running but no window yet (slow PC), or we couldn't look at all: never call
   // that a failure, or the retry would open the game twice.
-  return seen || !looked ? 'open' : 'gone';
+  return running || !looked ? 'open' : 'gone';
 }
 
-// Roblox can't open another game right now: closing one game while others are
-// open leaves a hidden copy of Roblox behind that gets the next launch. That copy
-// is still signed in as somebody else, or it's gone and the new client crashes.
-// Only closing every Roblox clears it, so the window offers to do that.
+// Roblox's note points at a process that's gone (see "Roblox's note" in
+// launcher.js) and a fresh copy didn't fix it. Then only closing every Roblox
+// helps, so the window offers to do that.
 function stuckError() {
   const err = new Error("Roblox can't open another game until every Roblox is closed.");
   err.stuck = true;
   return err;
 }
 
-/** What's running right before a launch, once games that are closing are really gone. */
-async function readyToLaunch() {
-  // So would a copy whose own game window you closed a moment ago.
-  const gameClosed = pid => Date.now() - (windowlessSince.get(String(pid)) ?? Infinity) >= 3000;
-  for (let i = 0; ; i++) {
+let lastFixAt = 0; // when a fresh copy last got Roblox going again
+
+/**
+ * What's running right before a launch. Waits for games that are closing and for
+ * the background copy Roblox then starts, and makes sure Roblox's note is good.
+ * renew: it looked good but the launch failed, so get a fresh copy anyway.
+ */
+async function readyToLaunch(renew = false) {
+  const closedFor = pid => Date.now() - (windowlessSince.get(String(pid)) ?? Infinity);
+  const gameClosed = pid => closedFor(pid) >= 3000;
+  for (let i = 0, fixed = false; ; i++) {
     const left = await launcher.cleanupRobloxLeftovers(gameClosed).catch(() => null);
     if (!left) return launcher.listRobloxProcesses().catch(() => []);
-    if (left.copies.length) throw stuckError();
-    const closing = left.procs.some(p => !p.hasWindow && seenWithWindow.has(String(p.pid)));
-    if (!closing || i >= 16 || joinCancel) return left.procs;
-    await new Promise(r => setTimeout(r, 500)); // it starts its hidden copy while it closes
+    if (joinCancel || !left.procs.length) return left.procs;
+    const exe = await launcher.launchExe(left);
+    const note = launcher.launchNote(left, exe, gameClosed);
+    const bad = exe && !fixed && (renew || note !== 'ok');
+    if (!renew) {
+      const closing = left.procs.some(p => !p.hasWindow && !p.tray && seenWithWindow.has(String(p.pid)) && !(closedFor(p.pid) >= 10000));
+      const starting = left.copies.some(p => Date.now() - p.startMs < 6000 && left.notes[p.exe]?.pid !== p.pid);
+      if (i < 16 && (closing || starting || (note === 'dead' && i < 6))) { await new Promise(r => setTimeout(r, 500)); continue; }
+    }
+    if (!bad) {
+      if (fixed && note !== 'ok') throw stuckError();
+      return left.procs;
+    }
+    log('Getting Roblox ready for another game...');
+    const pid = await launcher.startFreshCopy(exe);
+    if (!pid) throw stuckError();
+    lastFixAt = Date.now();
+    fixed = true;
+    renew = false;
+    // The old ones aren't needed anymore.
+    await launcher.killProcesses(left.procs.filter(p => left.copies.includes(p) || (!p.hasWindow && gameClosed(p.pid))).map(p => p.pid));
   }
+}
+
+/** A background copy opened this account's game: remember that, and check it's really this account. */
+function followCopy(acc, copy) {
+  launcher.adoptGame(copy.pid, copy.startMs, acc.browserTrackerId);
+  let tries = 0;
+  const timer = setInterval(() => {
+    const id = launcher.joinedAs(copy.startMs);
+    if (!id && ++tries < 30) return;
+    clearInterval(timer);
+    if (!id || id === String(acc.userId)) return;
+    const real = vault.accounts.find(a => String(a.userId) === id);
+    if (real) launcher.adoptGame(copy.pid, copy.startMs, real.browserTrackerId);
+    log(`${acc.username}: Roblox opened this game as ${real ? real.username : 'another account'} instead. Close that window and join again.`, 'error');
+  }, 2000);
 }
 
 // Keeps the details of failed launches in launch-errors.txt (on this PC only, no
@@ -615,12 +669,13 @@ async function noteFailedLaunch(acc, { attempt, mode, direct, startedAt, before 
   try {
     const now = await launcher.snapshotRoblox().catch(() => null);
     const held = await launcher.isLockHeld().catch(() => 'unknown');
-    const list = procs => procs.map(p => `${p.pid}${p.hasWindow ? ' window' : ' no window'}${p.tray ? ' background copy' : ''}`).join(', ') || 'none';
+    const list = procs => procs.map(p => `${p.pid}${p.hasWindow ? ' window' : ' no window'}${p.copy ? ' background copy' : ''}`).join(', ') || 'none';
+    const notes = Object.values(now?.notes || {}).map(n => (n.pid ? `${n.pid}${n.ok ? '' : ' (window gone)'}` : n)).join(', ') || 'nothing';
     const text = [
       `=== ${new Date().toLocaleString()}  v${app.getVersion()}  ${acc.username}  try ${attempt}, ${mode}, ${Math.round((Date.now() - startedAt) / 1000)}s in`,
       `lock: app says ${launcher.isMultiRobloxOwned() ? 'ours' : 'not ours'}, Windows says ${held === true ? 'held' : held === false ? 'FREE' : held}; ${direct ? 'Roblox itself' : 'other launcher'}`,
       `running before: ${list([...before.values()])}`,
-      `running after: ${now ? list(now.procs) : 'could not look'}`,
+      `running after: ${now ? list(now.procs) : 'could not look'}; Roblox's note names ${notes}`,
       ...launcher.robloxSessionNotes(startedAt), '', ''].join('\r\n');
     const old = await fs.promises.readFile(LAUNCH_ERRORS_FILE, 'utf8').catch(() => '');
     await fs.promises.writeFile(LAUNCH_ERRORS_FILE, (old + text).slice(-200000));
@@ -703,21 +758,26 @@ async function joinWith(acc, opts) {
 
   // Launch, check that a client really came up, and try again if it didn't.
   const startedAt = Date.now();
+  let renew = false;
+  let wasStuck = false;
   for (let attempt = 1; ; attempt++) {
-    // Right before starting (not earlier): a background copy left by a client you
-    // just closed would grab this launch instead of a fresh client.
-    const procs = await readyToLaunch();
+    const procs = await readyToLaunch(renew); // right before starting, not earlier
+    if (joinCancel) return;
     const before = new Map(procs.map(p => [Number(p.pid), p]));
     const { direct } = await launcher.launchUri(launcher.buildLaunchUri(launch));
     vault.update(acc.id, { lastUse: new Date().toISOString() });
     log(`${acc.username}: launching`);
 
-    const result = await waitForClient(before, { untilWindow: opts.untilWindow, patience: direct ? 12000 : 60000, hitDeadCopy: () => launcher.launchHitDeadCopy(opts.queuedAt || startedAt) });
+    const result = await waitForClient(before, { untilWindow: opts.untilWindow, patience: direct ? 12000 : 60000, hitDeadCopy: () => launcher.launchHitDeadCopy(Math.max(opts.queuedAt || startedAt, lastFixAt)), onCopy: copy => followCopy(acc, copy) });
     if (result === 'stuck') {
       await noteFailedLaunch(acc, { attempt, mode: launch.mode, direct, startedAt, before });
-      throw stuckError();
+      if (wasStuck) throw stuckError();
+      wasStuck = renew = true;
+      launch.ticket = await clientFor(acc).getAuthTicket();
+      continue;
     }
     if (result !== 'gone') break;
+    renew = procs.some(p => p.tray); // it went to a background copy that did nothing with it
     // Without the lock a second client can't stay open, so trying again is no use.
     if (!launcher.isMultiRobloxOwned() && before.size) {
       const err = new Error('Roblox closed on launch (it was already running without Multi-Roblox). Click "Stop & Close All", make sure the Multi-Roblox pill is ON, then launch again.');
@@ -1262,7 +1322,7 @@ function registerIpc() {
         // Cap how many Roblox clients run at once. Count EVERY Roblox process,
         // not just ones with a window yet - otherwise clients still loading (no
         // window) don't count and the app blows past the limit (e.g. 51 at once).
-        for (let waited = 0; (await launcher.listRobloxProcesses().catch(() => [])).length >= max; waited += 1.5) {
+        for (let waited = 0; (await launcher.countGames().catch(() => 0)) >= max; waited += 1.5) {
           if (joinCancel) break;
           if (waited === 0) log(`Reached the ${max}-client limit - close a Roblox window to launch ${accounts[i].username}`);
           if (waited >= 120) { log(`Still at the ${max}-client limit after 2 min; stopping.`, 'error'); joinCancel = true; break; }
@@ -1492,6 +1552,7 @@ if (!gotLock) {
     fs.mkdirSync(PROFILES_DIR, { recursive: true });
     settings = { ...DEFAULT_SETTINGS, ...readJson(SETTINGS_FILE, {}) };
     recentGames = readJson(RECENT_FILE, []);
+    launcher.rememberGamesIn(OPEN_GAMES_FILE);
     vault = new Vault(DATA_DIR);
     vault.load();
 

@@ -99,11 +99,25 @@ if (-not $procs.Count) { return }
 $cmd = Get-RobloxCommand $procs
 $procs | Where-Object { $cmd[[int]$_.Id] -match ('(-b\\s+|browsertrackerid[:=])' + $env:TRACKER + '\\b') } | ForEach-Object { $_.Id }`, { TRACKER: String(browserTrackerId) });
   const pids = out.split(/\s+/).filter(Boolean).map(Number);
-  for (const pid of pids) {
-    try { process.kill(pid); } catch { /* already gone */ }
+  for (const [pid, g] of adopted) if (g.tracker === String(browserTrackerId) && !pids.includes(pid) && await isStill(pid, g)) pids.push(pid);
+  if (!pids.length) return 0;
+  const killed = await killProcesses(pids);
+  // Roblox's note points at this one, so it has to leave by itself.
+  for (const pid of pids.filter(p => !killed.includes(p) && isAlive(p))) await closeNicely(pid);
+  await new Promise(r => setTimeout(r, 750)); // let Roblox drop the session
+  return pids.filter(p => !isAlive(p)).length;
+}
+
+/** Closes a game the way clicking the X twice does (the first click makes it ask "are you sure?"). */
+async function closeNicely(pid) {
+  for (let i = 0; i < 20 && isAlive(pid); i++) {
+    if (i === 0 || i === 4) await ps(`[RamWin]::AskToClose(${Number(pid)})`).catch(() => {});
+    await new Promise(r => setTimeout(r, 500));
   }
-  if (pids.length) await new Promise(r => setTimeout(r, 750)); // let Roblox drop the session
-  return pids.length;
+  if (!isAlive(pid)) return;
+  // It won't. Once the note points at a fresh copy, closing it by force is safe.
+  const exe = (await snapshotRoblox().catch(() => null))?.procs.find(p => p.pid === pid)?.exe;
+  if (exe && await startFreshCopy(exe)) await killProcesses([pid]);
 }
 
 async function countRobloxClients() {
@@ -134,12 +148,17 @@ foreach ($p in $procs) { "{0}\`t{1}" -f $p.Id, [int]$vis.ContainsKey([int]$p.Id)
   });
 }
 
+/** Roblox processes that are a game or about to be one (not idle background copies). */
+async function countGames() {
+  return (await snapshotRoblox()).procs.filter(p => !p.tray).length;
+}
+
 /**
  * One look at everything Roblox is running:
- * { updating, procs: [{ pid, hasWindow, authBox, tray, startMs }] }.
- * "tray" = started as `--launch-to-tray`: Roblox 0.751+ starts a background copy
- * of itself when a client quits. The slow command-line scan only runs when some
- * Roblox process has no visible window. Rejects if the look fails.
+ * { updating, procs: [{ pid, hasWindow, authBox, tray, copy, exe, startMs }], notes }.
+ * "copy" = started as `--launch-to-tray`: Roblox 0.751+ starts a background copy
+ * of itself when a client quits. "tray" = a copy without a window.
+ * notes: exe -> { pid, ok } or 'unreadable', see launchNote. Rejects if the look fails.
  */
 async function snapshotRoblox() {
   const out = await ps(`
@@ -147,27 +166,133 @@ $upd = @(Get-Process RobloxPlayerInstaller -ErrorAction SilentlyContinue).Count
 "U|$upd"
 $procs = @(Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)
 if (-not $procs.Count) { return }
-$vis = @{}; $bad = @{}; $tray = @{}
+$vis = @{}; $bad = @{}; $notes = @{}
 foreach ($w in [RamWin]::List([int[]]$procs.Id)) {
   $vis[[int]$w.Pid] = $true
   if ($w.Title -match 'Authentication Failed') { $bad[[int]$w.Pid] = $true }
 }
-$hidden = @($procs | Where-Object { -not $vis.ContainsKey([int]$_.Id) })
-if ($hidden.Count) {
-  $cmd = Get-RobloxCommand $hidden
-  foreach ($p in $hidden) { if ($cmd[[int]$p.Id] -match '--launch-to-tray') { $tray[[int]$p.Id] = $true } }
-}
+$cmd = Get-RobloxCommand $procs
 foreach ($p in $procs) {
+  $cl = [string]$cmd[[int]$p.Id]; $exe = ''
+  if ($cl -match '^\\s*"([^"]+)"' -or $cl -match '^\\s*(\\S+)') { $exe = $matches[1] }
+  if ($exe) { $notes[$exe] = $true }
   $ms = 0; try { $ms = ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds() } catch { }
-  "P|{0}|{1}|{2}|{3}|{4}" -f $p.Id, [int]$vis.ContainsKey([int]$p.Id), [int]$bad.ContainsKey([int]$p.Id), [int]$tray.ContainsKey([int]$p.Id), $ms
-}`);
-  const snap = { updating: false, procs: [] };
+  "P|{0}|{1}|{2}|{3}|{4}|{5}" -f $p.Id, [int]$vis.ContainsKey([int]$p.Id), [int]$bad.ContainsKey([int]$p.Id), [int]($cl -match '--launch-to-tray'), $ms, $exe
+}
+foreach ($exe in $notes.Keys) { "N|{0}|{1}" -f $exe, [RamWin]::Note($exe) }`);
+  const snap = { updating: false, procs: [], notes: {} };
   for (const line of out.split('\n')) {
     const f = line.trim().split('|');
     if (f[0] === 'U') snap.updating = Number(f[1]) > 0;
-    if (f[0] === 'P') snap.procs.push({ pid: Number(f[1]), hasWindow: f[2] === '1', authBox: f[3] === '1', tray: f[4] === '1', startMs: Number(f[5]) || 0 });
+    if (f[0] === 'P') snap.procs.push({ pid: Number(f[1]), hasWindow: f[2] === '1', authBox: f[3] === '1', tray: f[4] === '1' && f[2] !== '1', copy: f[4] === '1', exe: f[6] || '', startMs: Number(f[5]) || 0 });
+    if (f[0] === 'N' && f[2] === 'unreadable') snap.notes[f[1]] = 'unreadable';
+    else if (f[0] === 'N' && f[2] !== 'none') { const [pid, ok] = f[2].split(' ').map(Number); if (pid) snap.notes[f[1]] = { pid, ok: ok === 1 }; }
   }
   return snap;
+}
+
+// ---- Roblox's note ----
+// Roblox keeps a note of which of its processes hears about the next launch: an
+// open game, or the background copy it starts when you close one. Every open
+// Roblox keeps that note alive. If the process it names is killed while another
+// game is open, every new launch crashes (SingleInstanceGuard, "Invalid window
+// handle") until all of Roblox is closed. So it is never killed; a launch that
+// goes to a waiting background copy simply opens in there.
+
+/** Is killing this process going to leave the note pointing at nothing? */
+function isNoted(snap, pid, leaving = [pid]) {
+  const p = snap.procs.find(x => x.pid === pid);
+  if (!p || !snap.procs.some(x => !leaving.includes(x.pid) && (x.exe === p.exe || !x.exe || !p.exe))) return false;
+  return Object.values(snap.notes || {}).some(n => n === 'unreadable' || n.pid === pid) || !p.exe;
+}
+
+/**
+ * What the next launch runs into: 'ok', 'dead' (the note names a process that's
+ * gone, the launch would crash) or 'used' (it names a leftover whose game is closed).
+ */
+function launchNote(snap, exe, gameClosed = () => false) {
+  const n = (snap.notes || {})[exe];
+  if (!n || n === 'unreadable') return 'ok'; // nothing to go wrong, or we can't tell
+  const p = snap.procs.find(x => x.pid === n.pid);
+  if (!p || !n.ok) return 'dead';
+  return !p.hasWindow && gameClosed(p.pid) ? 'used' : 'ok';
+}
+
+/** The running Roblox the next launch belongs to ('' = none of it is running, or unclear). */
+async function launchExe(snap) {
+  const running = [...new Set(snap.procs.map(p => p.exe).filter(Boolean))];
+  const { exe } = await getPlayerHandler().catch(() => ({ exe: '' }));
+  if (/RobloxPlayerBeta\.exe$/i.test(exe)) return running.find(r => r.toLowerCase() === exe.toLowerCase()) || '';
+  return running.length === 1 ? running[0] : '';
+}
+
+/**
+ * Starts a fresh background copy, the same way Roblox does, and waits until the
+ * note names it. Returns its pid, or 0 if that didn't work.
+ */
+async function startFreshCopy(exe, patience = 20000) {
+  const startedAt = Date.now();
+  const child = spawn(exe, ['--launch-to-tray'], { cwd: path.dirname(exe), detached: true, stdio: 'ignore', windowsHide: true });
+  if (!await new Promise(r => { child.once('spawn', () => r(true)); child.once('error', () => r(false)); })) return 0;
+  child.unref();
+  while (Date.now() - startedAt < patience) {
+    await new Promise(r => setTimeout(r, 400));
+    const snap = await snapshotRoblox().catch(() => null);
+    if (!snap) continue;
+    const fresh = snap.procs.filter(p => p.tray && p.startMs >= startedAt - 1000);
+    const n = snap.notes[exe];
+    if (n && n.ok && fresh.some(p => p.pid === n.pid)) return n.pid;
+    if (!fresh.length && Date.now() - startedAt > 3000) break; // it quit again
+  }
+  await killProcesses([child.pid]);
+  return 0;
+}
+
+// Games that opened inside a background copy. Their command line doesn't say
+// which account they are, so remember it (also across a restart of the app).
+const adopted = new Map(); // pid -> { tracker, startMs }
+let adoptedFile = '';
+function rememberGamesIn(file) {
+  adoptedFile = file;
+  try { for (const [pid, g] of JSON.parse(fs.readFileSync(file, 'utf8'))) adopted.set(Number(pid), g); } catch { /* none yet */ }
+}
+function adoptGame(pid, startMs, tracker) {
+  for (const p of [...adopted.keys()]) if (!isAlive(p)) adopted.delete(p);
+  adopted.set(Number(pid), { tracker: String(tracker), startMs });
+  if (adoptedFile) try { fs.writeFileSync(adoptedFile, JSON.stringify([...adopted])); } catch { /* only for after a restart */ }
+}
+/** Windows reuses process ids: is this still the same process? */
+async function isStill(pid, g) {
+  return isAlive(pid) && !!(await snapshotRoblox().catch(() => null))?.procs.some(p => p.pid === pid && Math.abs(p.startMs - g.startMs) < 2000);
+}
+
+/** The session log of the background copy started at this time, or ''. */
+function copyLog(startMs, dir) {
+  let best = '', bestGap = Infinity;
+  for (const name of fs.readdirSync(dir)) {
+    const m = name.match(/_(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z_Player_/);
+    if (!m || /CrashHandler/.test(name)) continue;
+    const gap = Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) - startMs;
+    if (gap < -2000 || gap > 15000 || Math.abs(gap) >= bestGap) continue;
+    if (!readPart(path.join(dir, name)).includes('AppState/TrayMode')) continue;
+    best = path.join(dir, name); bestGap = Math.abs(gap);
+  }
+  return best;
+}
+/** The first 256 KB of a log, and with `tail` the last 2 MB too. */
+function readPart(file, tail = false) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const read = (from, len) => { const b = Buffer.alloc(len); return b.toString('utf8', 0, fs.readSync(fd, b, 0, len, from)); };
+    const head = read(0, Math.min(size, 256 * 1024));
+    return tail && size > 256 * 1024 ? head + read(Math.max(256 * 1024, size - 2 * 1024 * 1024), Math.min(size - 256 * 1024, 2 * 1024 * 1024)) : head;
+  } finally { fs.closeSync(fd); }
+}
+
+/** The user id a background copy's game was joined with, from Roblox's own log ('' = not yet). */
+function joinedAs(startMs, dir = path.join(process.env.LOCALAPPDATA || '', 'Roblox', 'logs')) {
+  try { return [...readPart(copyLog(startMs, dir), true).matchAll(/game_join_loadtime:.*?\buserid:(\d+)/g)].pop()?.[1] || ''; } catch { return ''; }
 }
 
 /**
@@ -179,20 +304,9 @@ foreach ($p in $procs) {
 function trayTookLaunch(startMs, dir = path.join(process.env.LOCALAPPDATA || '', 'Roblox', 'logs')) {
   if (!startMs) return false;
   try {
-    for (const name of fs.readdirSync(dir)) {
-      const m = name.match(/_(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z_Player_/);
-      if (!m || /CrashHandler/.test(name)) continue;
-      const at = Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
-      if (at < startMs - 2000 || at > startMs + 15000) continue;
-      const head = Buffer.alloc(256 * 1024);
-      const fd = fs.openSync(path.join(dir, name), 'r');
-      let n = 0;
-      try { n = fs.readSync(fd, head, 0, head.length, 0); } finally { fs.closeSync(fd); }
-      const text = head.toString('utf8', 0, n);
-      if (text.includes('AppState/TrayMode') && /web launch, websiteBTId|User open main window/.test(text)) return true;
-    }
-  } catch { /* no logs -> treat as idle */ }
-  return false;
+    const file = copyLog(startMs, dir);
+    return !!file && /web launch, websiteBTId|User open main window|Joining game/.test(readPart(file, true));
+  } catch { return false; } // no logs -> treat as idle
 }
 
 /**
@@ -207,28 +321,32 @@ const isAlive = pid => { try { process.kill(pid, 0); return true; } catch { retu
 
 /**
  * Closes Roblox's idle background copies and returns what's left:
- * { closed, updating, procs, copies }.
- *
- * Only when nothing else of Roblox runs. Roblox writes down which copy gets the
- * next launch, and every open game keeps that note alive: close the copy while a
- * game is open, and each new client crashes (SingleInstanceGuard, "Invalid window
- * handle") until all of Roblox is closed. `copies` are the ones left for that reason. Clients showing an "Authentication Failed" box
- * are left open (procs[].authBox) so you can read it.
+ * { closed, updating, procs, notes, copies }.
+ * Only when nothing else of Roblox runs (see "Roblox's note"); `copies` are the
+ * ones left for that reason. Clients showing an "Authentication Failed" box are
+ * left open (procs[].authBox) so you can read it.
  */
 async function cleanupRobloxLeftovers(gameClosed) {
   const snap = await snapshotRoblox();
   const idle = idleTrays(snap.procs, trayTookLaunch, gameClosed);
-  if (idle.length < snap.procs.length) return { closed: 0, updating: snap.updating, procs: snap.procs, copies: idle };
+  if (idle.length < snap.procs.length) return { closed: 0, ...snap, copies: idle };
   for (const p of idle) { try { process.kill(p.pid); } catch { /* already gone */ } }
   for (let i = 0; i < 20 && idle.some(p => isAlive(p.pid)); i++) await new Promise(r => setTimeout(r, 50));
-  return { closed: idle.length, updating: snap.updating, procs: [], copies: [] };
+  return { closed: idle.length, updating: snap.updating, procs: [], notes: {}, copies: [] };
 }
 
-/** Force-kill the given process ids. */
+/**
+ * Force-closes these Roblox processes, except one Roblox's note points at while
+ * others are open. Returns the pids it did close; never throws.
+ */
 async function killProcesses(pids) {
-  if (!pids || !pids.length) return;
-  // Some of them may already be gone; that's fine, never throw for it.
-  await ps(`Stop-Process -Id ${pids.map(Number).filter(Boolean).join(',')} -Force -ErrorAction SilentlyContinue`).catch(() => {});
+  const want = (pids || []).map(Number).filter(Boolean);
+  if (!want.length) return [];
+  const snap = await snapshotRoblox().catch(() => null);
+  if (!snap) return [];
+  const kill = want.filter(pid => snap.procs.some(p => p.pid === pid) && !isNoted(snap, pid, want));
+  for (const pid of kill) { try { process.kill(pid); } catch { /* already gone */ } }
+  return kill;
 }
 
 // Each client we launch carries its account's browserTrackerId in its command
@@ -298,7 +416,8 @@ foreach ($prop in $m.PSObject.Properties) { [void][RamWin]::SetWindowText([IntPt
  * running it, read straight from the client's command line (every client we
  * launch carries "browsertrackerid:<id>"). Returns [{hwnd, tracker, title}]. This is
  * exact and unique per account - no start-time guessing, so two clients that
- * launch in the same second can't be mislabelled as each other.
+ * launch in the same second can't be mislabelled as each other. Games inside a
+ * background copy don't have it there; those were noted when they opened (adoptGame).
  */
 async function getWindowAccounts() {
   const out = await ps(`
@@ -311,12 +430,14 @@ foreach ($w in $wins) {
   $cl = $cmd[[int]$w.Pid]; $tid = $null
   if ($cl -match 'browsertrackerid[:=](\\d+)') { $tid = $matches[1] }
   elseif ($cl -match '-b\\s+(\\d+)') { $tid = $matches[1] }
-  if ($tid) { "{0}\`t{1}\`t{2}" -f $w.Hwnd, $tid, $w.Title }
+  $ms = 0; try { $ms = ([DateTimeOffset]($procs | Where-Object { $_.Id -eq $w.Pid }).StartTime).ToUnixTimeMilliseconds() } catch { }
+  "{0}\`t{1}\`t{2}\`t{3}\`t{4}" -f $w.Hwnd, $tid, $w.Pid, $ms, $w.Title
 }`);
   return String(out).split('\n').filter(Boolean).map(l => {
-    const [hwnd, tracker, ...title] = l.replace(/\r$/, '').split('\t');
-    return { hwnd, tracker, title: title.join('\t') };
-  });
+    const [hwnd, tracker, pid, startMs, ...title] = l.replace(/\r$/, '').split('\t');
+    const g = adopted.get(Number(pid));
+    return { hwnd, tracker: tracker || (g && Math.abs(g.startMs - startMs) < 2000 ? g.tracker : ''), title: title.join('\t') };
+  }).filter(w => w.tracker);
 }
 
 /** Tile every visible Roblox window into a grid across the primary monitor. */
@@ -450,6 +571,14 @@ module.exports = {
   trayTookLaunch,
   newestPlayer,
   cleanupRobloxLeftovers,
+  countGames,
+  isNoted,
+  launchNote,
+  launchExe,
+  startFreshCopy,
+  rememberGamesIn,
+  adoptGame,
+  joinedAs,
   killProcesses,
   listRobloxWindows,
   applyWindowTitles,

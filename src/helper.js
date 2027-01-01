@@ -18,6 +18,25 @@ public class RamWin {
  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowText(IntPtr h, string t);
  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int ht, bool repaint);
+ [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+ [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern IntPtr OpenFileMapping(uint access, bool inherit, string name);
+ [DllImport("kernel32.dll")] static extern IntPtr MapViewOfFile(IntPtr m, uint access, uint high, uint low, UIntPtr bytes);
+ [DllImport("kernel32.dll")] static extern bool UnmapViewOfFile(IntPtr v);
+ [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+ // Roblox's note about which of its processes hears about the next launch. Only
+ // ever read: "none", "unreadable" or "<pid> <1 if its window still exists>".
+ public static string Note(string exe) {
+  IntPtr m = OpenFileMapping(4, false, "Local\\" + exe.Replace('\\', '_').Replace('/', '_') + ".shm");
+  if (m == IntPtr.Zero) return Marshal.GetLastWin32Error() == 2 ? "none" : "unreadable";
+  IntPtr v = MapViewOfFile(m, 4, 0, 0, UIntPtr.Zero);
+  string s = "unreadable";
+  if (v != IntPtr.Zero) { s = Marshal.ReadInt32(v, 8) + " " + (IsWindow(new IntPtr(Marshal.ReadInt32(v, 0))) ? 1 : 0); UnmapViewOfFile(v); }
+  CloseHandle(m);
+  return s;
+ }
+ // The same as clicking the X.
+ public static void AskToClose(int pid) { foreach (RamWindow w in List(new int[] { pid })) PostMessage(new IntPtr(w.Hwnd), 0x112, new IntPtr(0xF060), IntPtr.Zero); }
  // Visible top-level windows of these processes.
  public static RamWindow[] List(int[] pids) {
   List<RamWindow> found = new List<RamWindow>();

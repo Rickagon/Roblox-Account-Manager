@@ -568,9 +568,7 @@ async function launchGames(opts) {
   const r = await api(window.ram.join(opts));
   if (!r?.stuck) return;
   const ok = await confirmDialog(
-    'You closed a game while others were open. Roblox then keeps a hidden copy of itself, and new games won\'t open right until every Roblox is closed.\n\n'
-    + 'To stop this for good: open the Roblox app, go to Settings > Device Preferences and turn off "Minimize to tray when closed".\n\n'
-    + 'Close every Roblox now and launch again? Games you have open will close.',
+    'Roblox won\'t open another game right now, and the app couldn\'t fix it by itself.\n\nClose every Roblox and launch again? Games you have open will close.',
     'Roblox is stuck',
     'Close all and launch');
   if (!ok) return;
