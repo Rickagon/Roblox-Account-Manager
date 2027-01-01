@@ -7,7 +7,7 @@ const { readRamFile } = require('./src/ramImport');
 const browser = require('./src/browser');
 const launcher = require('./src/launcher');
 const updater = require('./src/updater');
-const { parseModeration, describe, activeText } = require('./src/moderation');
+const { CHECK, parseModeration, describe, activeText } = require('./src/moderation');
 
 // Keep data OUT of AppData: sandboxed launchers (MSIX-packaged apps) silently
 // redirect AppData writes into their own container, which made different
@@ -179,7 +179,7 @@ async function checkAccount(acc, quiet = false) {
       return false;
     }
     // The login works, but Roblox blocks the account: find out what it got.
-    if (isModeratedError(e) && (await checkModeration(acc, true).catch(() => false)) && acc.moderation?.active) {
+    if (isModeratedError(e) && (await checkModeration(acc).catch(() => false)) && acc.moderation?.active) {
       vault.update(acc.id, { valid: true, lastChecked: new Date().toISOString() });
       if (!quiet) log(`${acc.username}: ${activeText(acc.moderation)}`, 'error');
       return true;
@@ -196,10 +196,10 @@ const isModeratedError = e => e.status === 403 && /moderated/i.test(e.message);
 const moderationTried = new Map(); // account id -> time of the last attempt
 
 /** Reads the warnings, bans and strikes of an account. False if that didn't work. */
-async function checkModeration(acc, restricted = false) {
+async function checkModeration(acc) {
   moderationTried.set(acc.id, Date.now());
   let raw;
-  try { raw = await clientFor(acc).getModeration(acc.userId, restricted); }
+  try { raw = await clientFor(acc).getModeration(acc.userId); }
   catch (e) {
     if (e.status === 429) throw e; // asked too much: the caller decides
     return false;
@@ -226,9 +226,9 @@ async function refreshModeration() {
     const due = vault.accounts.filter(a => {
       if (!a.cookie || age(moderationTried.get(a.id)) < 30 * 60000) return false;
       const m = a.moderation;
-      if (m?.strikesKnown === undefined) return true; // never checked, or by a version that didn't note this
-      // Running warnings and bans every half hour, the rest every 6 hours.
-      return age(Date.parse(m.checkedAt || 0)) > (m.active || !m.strikesKnown ? 30 * 60000 : 6 * 3600000);
+      if (m?.check !== CHECK) return true; // never checked, or by a version that looked at less
+      // Running warnings and bans every half hour, the rest every 2 hours.
+      return age(Date.parse(m.checkedAt || 0)) > (m.active || !m.strikesKnown ? 30 * 60000 : 2 * 3600000);
     });
     for (const acc of due) {
       const was = JSON.stringify(describe(acc.moderation));
@@ -643,7 +643,7 @@ async function recheckLock() {
  */
 async function joinErrorText(acc, e) {
   if (e.status === 403) {
-    const known = await checkModeration(acc, true).catch(() => false);
+    const known = await checkModeration(acc).catch(() => false);
     pushAccounts();
     return known && acc.moderation?.active ? `can't join. ${activeText(acc.moderation)}` : e.message;
   }

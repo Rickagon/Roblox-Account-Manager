@@ -229,10 +229,10 @@ class RobloxClient {
 
   /**
    * Warnings, bans and strikes of this account, as Roblox's own pages read them.
-   * `restricted`: Roblox just refused a request with "User is moderated", so also
-   * look for locks that are not a warning or ban.
+   * Also looks for blocks that are not a warning or ban: those only show up in
+   * v2, while the strikes and standing of the account look perfectly clean.
    */
-  async getModeration(userId, restricted = false) {
+  async getModeration(userId) {
     const optional = p => p.catch(e => { if (e.status === 429) throw e; return null; });
     const [notApproved, standing, list] = await Promise.all([
       this.json('https://usermoderation.roblox.com/v1/not-approved'),
@@ -240,8 +240,8 @@ class RobloxClient {
       userId ? optional(this.json(`https://apis.roblox.com/moderation-appeal-service/v1/users/${userId}/violations?page_size=50`)) : null,
     ]);
     let restriction = null;
-    if (restricted && !notApproved?.punishmentTypeDescription) {
-      restriction = (await optional(this.json('https://usermoderation.roblox.com/v2/not-approved')))?.restriction || null;
+    if (!notApproved?.punishmentTypeDescription) {
+      restriction = (await this.json('https://usermoderation.roblox.com/v2/not-approved'))?.restriction || null;
     }
     return { notApproved, standing, violations: Array.isArray(list?.violations) ? list.violations : null, restriction };
   }

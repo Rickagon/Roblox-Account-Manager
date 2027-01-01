@@ -2,6 +2,8 @@
 // a running warning or ban, and the strikes that are on its record.
 
 const UNIT = { hour: 'h', day: 'd', month: 'mo', year: 'y' };
+// Goes up when a check looks at more: older results are then checked again first.
+const CHECK = 2;
 // Strikes that were taken back (appeal won, or closed by Roblox) don't count.
 const COUNTS = new Set(['VIOLATION_STATE_INITIATED', 'VIOLATION_STATE_APPEAL_ACTIVE', 'VIOLATION_STATE_APPEAL_DENIED']);
 const RATING = { fair: 'Fair', at_risk: 'At risk', critical: 'Critical', banned: 'Banned' };
@@ -58,6 +60,7 @@ function parseModeration({ notApproved, standing, violations, restriction }, pre
     past: past.sort((a, b) => b.at.localeCompare(a.at)),
     // Only say "0 strikes" when Roblox really sent the list.
     strikesKnown: !!violations || !!previous?.strikesKnown,
+    check: CHECK,
     standing: standing?.statusInfo?.status || previous?.standing || '',
     checkedAt: new Date().toISOString(),
   };
@@ -75,12 +78,13 @@ function activeText(mod) {
   const when = !a.until ? '' : over ? ', now over' : `, ends ${dayTime(a.until)}`;
   const rule = mod.past[0]?.rule;
   const canReturn = a.kind === 'warn' || over;
+  if (a.kind === 'other') return `${a.title}${a.since ? ` since ${day(a.since)}` : ''}${when}. Open its browser to see why`;
   return `${a.title}${when}${rule ? ` (${rule})` : ''}${canReturn ? '. Open its browser and press Continue on the Roblox page to play again' : ''}`;
 }
 
 /** What the interface shows: { badge, level: 'bad'|'warn'|'ok', active, deleted, lines }, or null if nothing is known yet. */
 function describe(mod) {
-  if (!mod || (!mod.active && !mod.past.length && !mod.strikesKnown)) return null;
+  if (!mod || (!mod.active && !mod.past.length && !(mod.strikesKnown && mod.check === CHECK))) return null;
   const lines = [];
   if (mod.active) {
     lines.push(activeText(mod));
@@ -96,6 +100,7 @@ function describe(mod) {
     lines.push('0 strikes on record');
   }
   if (RATING[mod.standing]) lines.push(`Roblox rates this account: ${RATING[mod.standing]}`);
+  if (mod.checkedAt) lines.push(`Checked ${dayTime(mod.checkedAt)}`);
   const serious = mod.standing === 'critical' || mod.standing === 'at_risk';
   const clean = !mod.active && !n && !serious;
   return {
@@ -107,4 +112,4 @@ function describe(mod) {
   };
 }
 
-module.exports = { parseModeration, describe, activeText };
+module.exports = { CHECK, parseModeration, describe, activeText };
