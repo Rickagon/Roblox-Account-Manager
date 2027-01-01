@@ -7,6 +7,7 @@ const { readRamFile } = require('./src/ramImport');
 const browser = require('./src/browser');
 const launcher = require('./src/launcher');
 const updater = require('./src/updater');
+const { parseModeration, describe, activeText } = require('./src/moderation');
 
 // Keep data OUT of AppData: sandboxed launchers (MSIX-packaged apps) silently
 // redirect AppData writes into their own container, which made different
@@ -69,6 +70,7 @@ let recentGames = [];
 const clients = new Map(); // account id -> RobloxClient
 let presenceTimer;
 let keepAliveTimer;
+let moderationTimer;
 let joinInProgress = false; // a launch batch is running
 let joinCancel = false;     // request to stop the launch queue
 
@@ -106,6 +108,7 @@ function publicAccount(a) {
     addedAt: a.addedAt,
     cookieUpdatedAt: a.cookieUpdatedAt,
     avatarUrl: a.avatarUrl || '',
+    infraction: describe(a.moderation),
   };
 }
 function pushAccounts() {
@@ -143,8 +146,14 @@ function clientFor(acc) {
   return c;
 }
 
+// The account used for general lookups. Roblox refuses those from a warned or
+// banned account, so it must not be one of them.
+function lookupAccount() {
+  return vault.accounts.find(a => a.valid && !a.moderation?.active);
+}
+
 function anyValidClient() {
-  const acc = vault.accounts.find(a => a.valid);
+  const acc = lookupAccount();
   return acc ? clientFor(acc) : new RobloxClient('');
 }
 
@@ -160,6 +169,7 @@ async function checkAccount(acc, quiet = false) {
       lastChecked: new Date().toISOString(),
     });
     if (wasInvalid) log(`${acc.username}: back online`); // recovered (e.g. after unlocking)
+    if (!quiet) await checkModeration(acc).catch(() => false);
     return true;
   } catch (e) {
     if (e.status === 401) {
@@ -167,9 +177,62 @@ async function checkAccount(acc, quiet = false) {
       if (!quiet) log(`${acc.username}: session expired, log in again to fix it`, 'error');
       return false;
     }
+    // The login works, but Roblox blocks the account: find out what it got.
+    if (isModeratedError(e) && (await checkModeration(acc, true).catch(() => false)) && acc.moderation?.active) {
+      vault.update(acc.id, { valid: true, lastChecked: new Date().toISOString() });
+      if (!quiet) log(`${acc.username}: ${activeText(acc.moderation)}`, 'error');
+      return true;
+    }
     if (!quiet) log(`${acc.username}: check failed (${e.message})`, 'error');
     return null;
   }
+}
+
+const isModeratedError = e => e.status === 403 && /moderated/i.test(e.message);
+
+// ---------- warnings and bans ----------
+
+const moderationTried = new Map(); // account id -> time of the last attempt
+
+/** Reads the warnings, bans and strikes of an account. False if that didn't work. */
+async function checkModeration(acc, restricted = false) {
+  moderationTried.set(acc.id, Date.now());
+  let raw;
+  try { raw = await clientFor(acc).getModeration(acc.userId, restricted); }
+  catch (e) {
+    if (e.status === 429) throw e; // asked too much: the caller decides
+    return false;
+  }
+  const before = acc.moderation;
+  const now = parseModeration(raw, before);
+  vault.update(acc.id, { moderation: now });
+  // Speak up about something new, not about what was already there.
+  if (now.active && now.active.since + now.active.title !== (before?.active?.since || '') + (before?.active?.title || '')) {
+    log(`${acc.username} got a Roblox ${activeText(now)}`, 'error');
+  } else if (before && now.past.length > before.past.length) {
+    log(`${acc.username} got a new Roblox strike${now.past[0].rule ? `: ${now.past[0].rule}` : ''}`, 'error');
+  }
+  return true;
+}
+
+// Keeps the warning/ban info fresh in the background, one account at a time.
+let moderationBusy = false;
+async function refreshModeration() {
+  if (moderationBusy) return;
+  moderationBusy = true;
+  try {
+    const age = t => Date.now() - (t || 0);
+    const due = vault.accounts.filter(a => {
+      if (!a.cookie || age(moderationTried.get(a.id)) < 30 * 60000) return false;
+      // Running warnings and bans every half hour, the rest every 6 hours.
+      return age(Date.parse(a.moderation?.checkedAt || 0)) > (a.moderation?.active ? 30 * 60000 : 6 * 3600000);
+    });
+    for (const acc of due) {
+      const was = JSON.stringify(describe(acc.moderation));
+      if (await checkModeration(acc) && JSON.stringify(describe(acc.moderation)) !== was) pushAccounts();
+      await new Promise(r => setTimeout(r, 700));
+    }
+  } catch { /* rate limited: the next round continues */ } finally { moderationBusy = false; }
 }
 
 // Quietly re-check accounts currently marked invalid, so one that recovered
@@ -297,7 +360,8 @@ async function pollPresence() {
   const ids = vault.accounts.filter(a => a.userId && a.valid).map(a => a.userId);
   if (!ids.length) return;
   presenceBusy = true;
-  const asker = vault.accounts.find(a => a.valid);
+  const asker = lookupAccount();
+  if (!asker) { presenceBusy = false; return; }
   try {
     const out = {};
     for (let i = 0; i < ids.length; i += 50) {
@@ -307,9 +371,12 @@ async function pollPresence() {
     send('presence', out);
   } catch (e) {
     console.error('presence', e.message);
-    // The account we asked with is logged out: flag it, so the next poll uses
+    // The account we asked with is logged out or banned: flag it, so the next poll uses
     // another one instead of the status dots staying dead for everybody.
-    if (e.status === 401 && (await checkAccount(asker)) === false) pushAccounts();
+    if (e.status === 401 || isModeratedError(e)) {
+      await checkAccount(asker).catch(() => null);
+      pushAccounts();
+    }
   } finally { presenceBusy = false; }
 }
 
@@ -359,6 +426,8 @@ function restartTimers() {
   clearInterval(keepAliveTimer);
   clearInterval(zombieTimer);
   clearInterval(recheckTimer);
+  clearInterval(moderationTimer);
+  moderationTimer = setInterval(refreshModeration, 10 * 60000);
   recheckTimer = setInterval(recheckInvalid, 150000); // heal recovered accounts every ~2.5 min
   presenceTimer = setInterval(pollPresence, Math.max(3, settings.presenceIntervalSec) * 1000);
   keepAliveTimer = setInterval(() => keepAlive(false), 60 * 60 * 1000);
@@ -512,6 +581,11 @@ async function waitForClient(before, { untilWindow = false, patience = 12000, sn
  * directly whether the login still works and say that instead.
  */
 async function joinErrorText(acc, e) {
+  if (e.status === 403) {
+    const known = await checkModeration(acc, true).catch(() => false);
+    pushAccounts();
+    return known && acc.moderation?.active ? `can't join. ${activeText(acc.moderation)}` : e.message;
+  }
   if (e.status !== 401) return e.message;
   const alive = await checkAccount(acc, true); // marks it expired if it is
   pushAccounts();
@@ -770,6 +844,7 @@ function registerIpc() {
     log(r.locked ? `Added ${acc.username} (account is LOCKED - unlock it on roblox.com, then Check sessions)` : `Added ${acc.username}`, r.locked ? 'error' : 'info');
     pushAccounts();
     refreshAvatars();
+    refreshModeration();
     return publicAccount(acc);
   });
 
@@ -881,6 +956,7 @@ function registerIpc() {
     // Fetch the online status of the just-added accounts so their dots show
     // right away instead of waiting for a manual "Check sessions". Non-blocking.
     if (added) for (const d of [300, 4000]) setTimeout(pollPresence, d);
+    refreshModeration();
     return { added, total: lines.length };
   });
 
@@ -939,6 +1015,7 @@ function registerIpc() {
     await Promise.all(slots.map(worker));
     refreshAvatars();
     if (added) for (const d of [300, 4000]) setTimeout(pollPresence, d);
+    refreshModeration();
     return { added, total: creds.length };
   });
 
@@ -1352,6 +1429,7 @@ if (!gotLock) {
       pollPresence();
       keepAlive(false);
       if (vault.accounts.some(a => !a.avatarUrl)) refreshAvatars();
+      setTimeout(refreshModeration, 5000);
       if (app.isPackaged) setTimeout(() => checkForUpdate(false), 3000); // quiet auto-check on startup
     });
   });

@@ -112,6 +112,17 @@ function renderAccounts() {
   applyPresence();
 }
 
+// The one thing most worth knowing: a running ban or warning, then a dead login,
+// then old strikes, then a missing password. Hover it for the details.
+function statusBadge(a) {
+  const inf = a.infraction;
+  const infBadge = () => el('span', { class: `badge ${inf.level}`, title: inf.lines.join('\n') }, inf.badge);
+  if (inf?.active && (a.valid || inf.deleted)) return infBadge();
+  if (!a.valid) return el('span', { class: 'badge bad' }, 'expired');
+  if (inf) return infBadge();
+  return a.hasPassword ? null : el('span', { class: 'badge nopw', title: 'No password saved' }, 'no pw');
+}
+
 function accountRow(a) {
   const row = el('div', {
     class: `trow${state.selected.has(a.id) ? ' selected' : ''}`,
@@ -127,9 +138,7 @@ function accountRow(a) {
       isAging(a) ? el('span', { class: 'aging', title: `Not launched in ${AGING_DAYS}+ days` }, '⏱') : null),
     el('div', { class: 'col-alias', title: a.alias || '' }, a.alias || ''),
     el('div', { class: 'col-game', 'data-uid': a.userId }), // filled by applyPresence when in-game
-    el('div', { class: 'col-status' },
-      !a.valid ? el('span', { class: 'badge bad' }, 'expired')
-        : !a.hasPassword ? el('span', { class: 'badge nopw', title: 'No password saved' }, 'no pw') : null),
+    el('div', { class: 'col-status' }, statusBadge(a)),
     el('div', { class: 'col-fill' })); // empty area: start a box-select here
   return row;
 }
@@ -183,8 +192,9 @@ function applyPresence() {
 // Live counter shown next to the accounts total in the toolbar.
 function updateCounts() {
   const total = state.accounts.length;
-  let ingame = 0, online = 0, dead = 0;
+  let ingame = 0, online = 0, dead = 0, punished = 0;
   for (const a of state.accounts) {
+    if (a.infraction?.active && (a.valid || a.infraction.deleted)) { punished++; continue; }
     if (!a.valid) { dead++; continue; }
     const t = state.presence[a.userId]?.userPresenceType;
     if (t === 2) ingame++;
@@ -197,6 +207,7 @@ function updateCounts() {
   if (ingame) kids.push(seg(' · '), seg(`${ingame} in-game`, 'c-ingame'));
   if (online) kids.push(seg(' · '), seg(`${online} online`, 'c-online'));
   if (dead) kids.push(seg(' · '), seg(`${dead} need login`, 'c-dead'));
+  if (punished) kids.push(seg(' · '), seg(`${punished} warned or banned`, 'c-dead'));
   box.replaceChildren(...kids);
 }
 
@@ -668,7 +679,10 @@ async function openUtils() {
   // For a batch, the current-password field is optional (uses saved passwords).
   $('#u-cur').placeholder = one ? 'Current password' : 'Current password (blank = use saved)';
   // List the accounts these actions will affect, and clear any old result.
-  $('#utils-accounts').replaceChildren(...accs.map(a => el('div', { class: 'ci-row' }, a.username)));
+  $('#utils-accounts').replaceChildren(...accs.map(a => el('div', { class: 'ci-row' }, a.infraction && !one ? `${a.username} (${a.infraction.badge})` : a.username)));
+  // One account: spell out its warnings, bans and strikes.
+  $('#utils-infractions').className = `utils-infractions ${one?.infraction ? one.infraction.level : 'hidden'}`;
+  $('#utils-infractions').replaceChildren(...(one?.infraction?.lines || []).map(t => el('div', {}, t)));
   utilsResult('');
   dlg.showModal();
 

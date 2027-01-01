@@ -172,6 +172,7 @@ label.check input { width: auto; margin: 0; }
 .acc .sub { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; flex: none; }
 .badge.bad { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
+.badge.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
 .badge.nopw { background: var(--panel-2); color: var(--muted); }
 
 .empty { text-align: center; margin-top: 48px; }
@@ -544,7 +545,7 @@ table.servers th, table.servers td { padding: 4px 6px; }
 /* ---------- current-game column (keeps the empty drag area on the right) ---------- */
 /* columns share space with fr so they compress on narrow windows, and the
    right-hand drag/select area is always at least ~70px */
-.thead, .trow { grid-template-columns: minmax(130px, 1.4fr) minmax(90px, 1fr) minmax(100px, 1.3fr) 56px minmax(70px, 0.6fr); }
+.thead, .trow { grid-template-columns: minmax(130px, 1.4fr) minmax(90px, 1fr) minmax(100px, 1.3fr) 76px minmax(70px, 0.6fr); }
 .trow .col-game { color: var(--ok); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .pill { white-space: nowrap; }
@@ -568,5 +569,9 @@ table.servers th, table.servers td { padding: 4px 6px; }
 .utils-result { min-height: 16px; margin: 4px 0 2px; font-size: 12px; }
 .utils-result.working { color: var(--muted); }
 .utils-result.ok { color: var(--ok); }
+.utils-infractions { margin: 6px 0; padding: 6px 8px; border-radius: 5px; font-size: 12px; line-height: 1.45; max-height: 130px; overflow-y: auto; }
+.utils-infractions.hidden { display: none; }
+.utils-infractions.bad { background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.utils-infractions.warn { background: color-mix(in srgb, var(--warn) 14%, transparent); }
 .utils-result.warn { color: var(--warn); }
 .utils-result.err { color: var(--danger); }
