@@ -209,7 +209,7 @@ async function checkModeration(acc, restricted = false) {
   // Speak up about something new, not about what was already there.
   if (now.active && now.active.since + now.active.title !== (before?.active?.since || '') + (before?.active?.title || '')) {
     log(`${acc.username} got a Roblox ${activeText(now)}`, 'error');
-  } else if (before && now.past.length > before.past.length) {
+  } else if (before && before.strikesKnown !== false && now.past.length > before.past.length) {
     log(`${acc.username} got a new Roblox strike${now.past[0].rule ? `: ${now.past[0].rule}` : ''}`, 'error');
   }
   return true;
@@ -224,8 +224,10 @@ async function refreshModeration() {
     const age = t => Date.now() - (t || 0);
     const due = vault.accounts.filter(a => {
       if (!a.cookie || age(moderationTried.get(a.id)) < 30 * 60000) return false;
+      const m = a.moderation;
+      if (m?.strikesKnown === undefined) return true; // never checked, or by a version that didn't note this
       // Running warnings and bans every half hour, the rest every 6 hours.
-      return age(Date.parse(a.moderation?.checkedAt || 0)) > (a.moderation?.active ? 30 * 60000 : 6 * 3600000);
+      return age(Date.parse(m.checkedAt || 0)) > (m.active || !m.strikesKnown ? 30 * 60000 : 6 * 3600000);
     });
     for (const acc of due) {
       const was = JSON.stringify(describe(acc.moderation));

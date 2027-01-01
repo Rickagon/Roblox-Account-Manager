@@ -56,6 +56,8 @@ function parseModeration({ notApproved, standing, violations, restriction }, pre
   return {
     active,
     past: past.sort((a, b) => b.at.localeCompare(a.at)),
+    // Only say "0 strikes" when Roblox really sent the list.
+    strikesKnown: !!violations || !!previous?.strikesKnown,
     standing: standing?.statusInfo?.status || previous?.standing || '',
     checkedAt: new Date().toISOString(),
   };
@@ -76,9 +78,9 @@ function activeText(mod) {
   return `${a.title}${when}${rule ? ` (${rule})` : ''}${canReturn ? '. Open its browser and press Continue on the Roblox page to play again' : ''}`;
 }
 
-/** What the interface shows: { badge, level: 'bad'|'warn', active, deleted, lines }, or null for a clean account. */
+/** What the interface shows: { badge, level: 'bad'|'warn'|'ok', active, deleted, lines }, or null if nothing is known yet. */
 function describe(mod) {
-  if (!mod || (!mod.active && !mod.past.length)) return null;
+  if (!mod || (!mod.active && !mod.past.length && !mod.strikesKnown)) return null;
   const lines = [];
   if (mod.active) {
     lines.push(activeText(mod));
@@ -90,12 +92,15 @@ function describe(mod) {
     for (const p of mod.past.slice(0, 5)) lines.push(`${p.at ? `${day(p.at)}: ` : ''}${p.rule || 'Broke the rules'}`);
     if (n > 5) lines.push(`and ${n - 5} more`);
     if (!mod.active && mod.past[0].note) lines.push(`Latest: ${short(mod.past[0].note)}`);
+  } else if (mod.strikesKnown) {
+    lines.push('0 strikes on record');
   }
   if (RATING[mod.standing]) lines.push(`Roblox rates this account: ${RATING[mod.standing]}`);
   const serious = mod.standing === 'critical' || mod.standing === 'at_risk';
+  const clean = !mod.active && !n && !serious;
   return {
-    badge: mod.active ? mod.active.badge : `${n} strike${n > 1 ? 's' : ''}`,
-    level: (mod.active ? mod.active.kind !== 'warn' : serious) ? 'bad' : 'warn',
+    badge: mod.active ? mod.active.badge : `${n} strike${n === 1 ? '' : 's'}`,
+    level: clean ? 'ok' : (mod.active ? mod.active.kind !== 'warn' : serious) ? 'bad' : 'warn',
     active: !!mod.active,
     deleted: mod.active?.kind === 'deleted',
     lines,

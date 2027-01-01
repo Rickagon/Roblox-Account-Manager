@@ -113,14 +113,15 @@ function renderAccounts() {
 }
 
 // The one thing most worth knowing: a running ban or warning, then a dead login,
-// then old strikes, then a missing password. Hover it for the details.
+// then the strikes. Hover it for the details. A clean account can also say "no pw".
 function statusBadge(a) {
   const inf = a.infraction;
   const infBadge = () => el('span', { class: `badge ${inf.level}`, title: inf.lines.join('\n') }, inf.badge);
   if (inf?.active && (a.valid || inf.deleted)) return infBadge();
   if (!a.valid) return el('span', { class: 'badge bad' }, 'expired');
-  if (inf) return infBadge();
-  return a.hasPassword ? null : el('span', { class: 'badge nopw', title: 'No password saved' }, 'no pw');
+  if (inf && inf.level !== 'ok') return infBadge();
+  const noPw = a.hasPassword ? null : el('span', { class: 'badge nopw', title: 'No password saved' }, 'no pw');
+  return [noPw, inf ? infBadge() : null];
 }
 
 function accountRow(a) {

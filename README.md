@@ -42,7 +42,7 @@ No installer. No command line. No nonsense. Right-click the .exe and
 - 🎮 **Multi-Roblox** - run as many clients at once as your PC can handle.
 - 🚀 **Launch anywhere** - a game, a specific server, a VIP/private link, or follow a friend.
 - 🔄 **Never log out** - automatic cookie refresh + a scheduled keep-alive.
-- 🚨 **Warnings and bans** - see who got a warning, a 1d ban or old strikes, with the reason and when it ends.
+- 🚨 **Warnings and bans** - see who got a warning, a 1d ban or strikes (and who has 0), with the reason and when it ends.
 - 🔒 **Encrypted vault** - every account locked down with Windows-grade encryption.
 - 🪟 **Lives in your tray** - holds the Multi-Roblox lock all session, can boot on startup.
 - 🎨 **Make it yours** - themes, aliases, groups, drag-select, right-click menus, bulk tools.
