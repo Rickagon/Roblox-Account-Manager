@@ -196,7 +196,7 @@ function trayTookLaunch(startMs, dir = path.join(process.env.LOCALAPPDATA || '',
 }
 
 /**
- * Background copies that are safe to close: no window, and no game handed to
+ * Background copies that do nothing: no window, and no game handed to
  * them, or that game's window is closed again (`gameClosed`).
  */
 function idleTrays(procs, tookLaunch = trayTookLaunch, gameClosed = () => false) {
@@ -207,15 +207,21 @@ const isAlive = pid => { try { process.kill(pid, 0); return true; } catch { retu
 
 /**
  * Closes Roblox's idle background copies and returns what's left:
- * { closed, updating, procs }. Clients showing an "Authentication Failed" box
+ * { closed, updating, procs, copies }.
+ *
+ * Only when nothing else of Roblox runs. Roblox writes down which copy gets the
+ * next launch, and every open game keeps that note alive: close the copy while a
+ * game is open, and each new client crashes (SingleInstanceGuard, "Invalid window
+ * handle") until all of Roblox is closed. `copies` are the ones left for that reason. Clients showing an "Authentication Failed" box
  * are left open (procs[].authBox) so you can read it.
  */
 async function cleanupRobloxLeftovers(gameClosed) {
   const snap = await snapshotRoblox();
   const idle = idleTrays(snap.procs, trayTookLaunch, gameClosed);
+  if (idle.length < snap.procs.length) return { closed: 0, updating: snap.updating, procs: snap.procs, copies: idle };
   for (const p of idle) { try { process.kill(p.pid); } catch { /* already gone */ } }
   for (let i = 0; i < 20 && idle.some(p => isAlive(p.pid)); i++) await new Promise(r => setTimeout(r, 50));
-  return { closed: idle.length, updating: snap.updating, procs: snap.procs.filter(p => !idle.includes(p)) };
+  return { closed: idle.length, updating: snap.updating, procs: [], copies: [] };
 }
 
 /** Force-kill the given process ids. */
@@ -245,13 +251,26 @@ function robloxSessionNotes(sinceMs, dir = path.join(process.env.LOCALAPPDATA ||
       const fd = fs.openSync(file, 'r');
       try { fs.readSync(fd, head, 0, head.length, 0); } finally { fs.closeSync(fd); }
       const lines = head.toString('utf8').split(/\r?\n/)
-        .filter(l => /Systray\]|WndProcessCheck\]|SingleSurfaceApp\] (setStage|shutDown|returnToLuaApp:)|AppState\/TrayMode|web launch|Joining game|Authentication|error code/i.test(l) && !/MutexWaitResultLoop/.test(l))
+        .filter(l => /RBXCRASH|NoReload|Systray\]|WndProcessCheck\]|SingleSurfaceApp\] (setStage|shutDown|returnToLuaApp:)|AppState\/TrayMode|web launch|Joining game|Authentication|error code/i.test(l) && !/MutexWaitResultLoop/.test(l))
         .map(l => l.replace(/^\S*T(\d\d:\d\d:\d\d)[^ ]*/, '$1').replace(/https?:\S+/g, '(link)').replace(/(ticket|code|token)([=:" ]+)\S+/gi, '$1$2(cut)').replace(/[\w-]{28,}/g, '(cut)').replace(/\b\d{6,}/g, '(id)').replace(/(\d{1,3}\.){3}\d{1,3}/g, '(ip)').slice(0, 160))
         .filter((l, i, all) => l.slice(8) !== all[i - 1]?.slice(8));
       out.push(`session ${name.match(/_Player_(\w+?)_/)?.[1] || ''}`, ...(lines.length > 24 ? [...lines.slice(0, 8), '...', ...lines.slice(-15)] : lines));
     }
   } catch { /* no logs */ }
   return out.slice(-80);
+}
+
+/** Did a client started since `sinceMs` crash because its launch went to a copy that's gone? */
+function launchHitDeadCopy(sinceMs, dir = path.join(process.env.LOCALAPPDATA || '', 'Roblox', 'logs')) {
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!/_Player_/.test(name) || /CrashHandler/.test(name)) continue;
+      const st = fs.statSync(path.join(dir, name));
+      if (st.birthtimeMs < sinceMs - 1000 || st.size > 64 * 1024) continue; // it dies within its first lines
+      if (/RBXCRASH.*SingleInstanceGuard/.test(fs.readFileSync(path.join(dir, name), 'utf8'))) return true;
+    }
+  } catch { /* no logs */ }
+  return false;
 }
 
 /** Visible top-level windows owned by RobloxPlayerBeta -> [{ hwnd, title }]. */
@@ -443,4 +462,5 @@ module.exports = {
   isLockHeld,
   forgetPlayer,
   robloxSessionNotes,
+  launchHitDeadCopy,
 };

@@ -561,7 +561,21 @@ async function doJoin() {
   const placeId = $('#place-id').value.trim();
   const jobId = $('#job-id').value.trim();
   if (!placeId && !jobId) return log('Enter a Place ID, or a private/VIP link in the Job ID box');
-  await api(window.ram.join({ ids: [...state.selected], placeId, jobId }));
+  await launchGames({ ids: [...state.selected], placeId, jobId });
+}
+
+async function launchGames(opts) {
+  const r = await api(window.ram.join(opts));
+  if (!r?.stuck) return;
+  const ok = await confirmDialog(
+    'You closed a game while others were open. Roblox then keeps a hidden copy of itself, and new games won\'t open right until every Roblox is closed.\n\n'
+    + 'To stop this for good: open the Roblox app, go to Settings > Device Preferences and turn off "Minimize to tray when closed".\n\n'
+    + 'Close every Roblox now and launch again? Games you have open will close.',
+    'Roblox is stuck',
+    'Close all and launch');
+  if (!ok) return;
+  await api(window.ram.closeAllRoblox());
+  await api(window.ram.join(opts));
 }
 
 async function doFollow() {
@@ -569,7 +583,7 @@ async function doFollow() {
   const followUser = $('#follow-user').value.trim();
   if (!followUser) return log('Enter a username to follow');
   state.settings = await api(window.ram.setSettings({ savedFollowUser: followUser }));
-  await api(window.ram.join({ ids: [...state.selected], followUser }));
+  await launchGames({ ids: [...state.selected], followUser });
 }
 
 async function openBrowserAt(choice) {
