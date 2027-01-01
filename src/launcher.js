@@ -248,9 +248,12 @@ function trayTookLaunch(startMs, dir = path.join(process.env.LOCALAPPDATA || '',
   return false;
 }
 
-/** Background copies that are safe to close: no window, and no game handed to them. */
-function idleTrays(procs, tookLaunch = trayTookLaunch) {
-  return procs.filter(p => p.tray && !p.hasWindow && !tookLaunch(p.startMs));
+/**
+ * Background copies that are safe to close: no window, and no game handed to
+ * them, or that game's window is closed again (`gameClosed`).
+ */
+function idleTrays(procs, tookLaunch = trayTookLaunch, gameClosed = () => false) {
+  return procs.filter(p => p.tray && !p.hasWindow && (gameClosed(p.pid) || !tookLaunch(p.startMs)));
 }
 
 const isAlive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -260,9 +263,9 @@ const isAlive = pid => { try { process.kill(pid, 0); return true; } catch { retu
  * { closed, updating, procs }. Clients showing an "Authentication Failed" box
  * are left open (procs[].authBox) so you can read it.
  */
-async function cleanupRobloxLeftovers() {
+async function cleanupRobloxLeftovers(gameClosed) {
   const snap = await snapshotRoblox();
-  const idle = idleTrays(snap.procs);
+  const idle = idleTrays(snap.procs, trayTookLaunch, gameClosed);
   for (const p of idle) { try { process.kill(p.pid); } catch { /* already gone */ } }
   for (let i = 0; i < 20 && idle.some(p => isAlive(p.pid)); i++) await new Promise(r => setTimeout(r, 50));
   return { closed: idle.length, updating: snap.updating, procs: snap.procs.filter(p => !idle.includes(p)) };
@@ -278,6 +281,31 @@ async function killProcesses(pids) {
 // Each client we launch carries its account's browserTrackerId in its command
 // line, so a window is matched to its account by reading that tracker id back
 // off the process - exact and unique, no launch-order or start-time guessing.
+
+/**
+ * What Roblox wrote about its own start and end since `sinceMs`, newest session
+ * last. Only lines about windows, the lock and quitting; ids and keys are cut out.
+ */
+function robloxSessionNotes(sinceMs, dir = path.join(process.env.LOCALAPPDATA || '', 'Roblox', 'logs')) {
+  const out = [];
+  try {
+    for (const name of fs.readdirSync(dir).sort()) {
+      if (!/_Player_/.test(name) || /CrashHandler/.test(name)) continue;
+      const file = path.join(dir, name);
+      const st = fs.statSync(file);
+      if (st.birthtimeMs < sinceMs - 1000) continue;
+      const head = Buffer.alloc(Math.min(st.size, 1024 * 1024));
+      const fd = fs.openSync(file, 'r');
+      try { fs.readSync(fd, head, 0, head.length, 0); } finally { fs.closeSync(fd); }
+      const lines = head.toString('utf8').split(/\r?\n/)
+        .filter(l => /Systray\]|WndProcessCheck\]|SingleSurfaceApp\] (setStage|shutDown|returnToLuaApp:)|AppState\/TrayMode|web launch|Joining game|Authentication|error code/i.test(l) && !/MutexWaitResultLoop/.test(l))
+        .map(l => l.replace(/^\S*T(\d\d:\d\d:\d\d)[^ ]*/, '$1').replace(/https?:\S+/g, '(link)').replace(/(ticket|code|token)([=:" ]+)\S+/gi, '$1$2(cut)').replace(/[\w-]{28,}/g, '(cut)').replace(/\b\d{6,}/g, '(id)').replace(/(\d{1,3}\.){3}\d{1,3}/g, '(ip)').slice(0, 160))
+        .filter((l, i, all) => l.slice(8) !== all[i - 1]?.slice(8));
+      out.push(`session ${name.match(/_Player_(\w+?)_/)?.[1] || ''}`, ...(lines.length > 24 ? [...lines.slice(0, 8), '...', ...lines.slice(-15)] : lines));
+    }
+  } catch { /* no logs */ }
+  return out.slice(-80);
+}
 
 /** Visible top-level windows owned by RobloxPlayerBeta -> [{ hwnd, title }]. */
 async function listRobloxWindows() {
@@ -450,6 +478,10 @@ function spawnHolder() {
 $c1=$false; $c2=$false
 $m = [System.Threading.Mutex]::new($true, 'ROBLOX_singletonMutex', [ref]$c1)
 try { $e = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::AutoReset, 'ROBLOX_singletonEvent', [ref]$c2) } catch { }
+# Our own previous holder can still be letting go. With no Roblox open, just wait for it.
+if (-not $c1 -and -not (Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue)) {
+  try { $c1 = $m.WaitOne(4000) } catch [System.Threading.AbandonedMutexException] { $c1 = $true }
+}
 if ($c1) { [Console]::Out.WriteLine('OWNED') } else { [Console]::Out.WriteLine('EXISTS') }
 [Console]::Out.Flush()
 [void][Console]::In.ReadLine()
@@ -477,9 +509,9 @@ function enableMultiRoblox() {
   return new Promise(resolve => {
     let done = false;
     const finish = r => { if (!done) { done = true; resolve(r); } };
-    child.stdout.once('data', buf => { mutexOwned = buf.toString().includes('OWNED'); finish({ enabled: true, owned: mutexOwned }); });
+    child.stdout.once('data', buf => { if (mutexHolder === child) mutexOwned = buf.toString().includes('OWNED'); finish({ enabled: true, owned: mutexOwned }); });
     child.on('exit', () => finish({ enabled: false, owned: false }));
-    setTimeout(() => finish({ enabled: !!mutexHolder, owned: mutexOwned }), 4000);
+    setTimeout(() => finish({ enabled: !!mutexHolder, owned: mutexOwned }), 9000);
   });
 }
 
@@ -496,6 +528,21 @@ function disableMultiRoblox() {
 function isMultiRobloxEnabled() {
   return !!mutexHolder;
 }
+
+/** Is the lock really being held right now? Asks Windows instead of trusting our own flag. */
+async function isLockHeld() {
+  const out = await ps(`
+$m = $null
+if (-not [System.Threading.Mutex]::TryOpenExisting('ROBLOX_singletonMutex', [ref]$m)) { 'FREE'; exit 0 }
+$got = $false
+try { $got = $m.WaitOne(0) } catch { $got = $true }
+if ($got) { $m.ReleaseMutex(); 'FREE' } else { 'HELD' }
+exit 0`);
+  return !out.includes('FREE');
+}
+
+/** Forget where Roblox is installed, so the next launch looks it up again. */
+function forgetPlayer() { cachedHandler = null; }
 
 // True only when the app grabbed the single-instance lock BEFORE any Roblox
 // started. When false, launching a new client while one is running would cancel
@@ -525,4 +572,7 @@ module.exports = {
   disableMultiRoblox,
   isMultiRobloxEnabled,
   isMultiRobloxOwned,
+  isLockHeld,
+  forgetPlayer,
+  robloxSessionNotes,
 };

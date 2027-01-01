@@ -27,6 +27,7 @@ const DATA_DIR = app.getPath('userData');
 const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const RECENT_FILE = path.join(DATA_DIR, 'recent-games.json');
+const LAUNCH_ERRORS_FILE = path.join(DATA_DIR, 'launch-errors.txt');
 const UPDATE_RESULT_FILE = path.join(DATA_DIR, 'update-result.json');
 const DEFAULT_RAM_DIR = path.join(app.getPath('downloads'), 'Roblox.Account.Manager.3.6.1', 'Roblox Account Manager');
 
@@ -547,9 +548,13 @@ async function addRecentGame(placeId) {
 // Did the launch really produce a client? 'open' | 'gone' (nothing came up, or it
 // died before showing a window) | 'stopped' (you pressed Stop).
 // untilWindow: keep watching until its window is there, not just the process.
+// before: what was running at launch, pid -> { hasWindow, tray }.
 async function waitForClient(before, { untilWindow = false, patience = 12000, snapshot = launcher.snapshotRoblox, tick = 700 } = {}) {
   let deadline = Date.now() + patience;
   const hardStop = Date.now() + 240000;
+  // Background copies that could take this game over instead of a new client.
+  const copies = [...before].filter(([, p]) => p.tray && !p.hasWindow).map(([pid]) => pid);
+  if (copies.length) deadline = Date.now() + Math.max(patience, 30000);
   let seen = false;
   let looked = false;
   let saidUpdating = false;
@@ -569,12 +574,40 @@ async function waitForClient(before, { untilWindow = false, patience = 12000, sn
     // the game, the process we started exits again after about half a second.
     const mine = snap.procs.filter(p => !before.has(p.pid) && (p.hasWindow || Date.now() - p.startMs >= 1500));
     if (mine.some(p => p.hasWindow) || (mine.length && !untilWindow)) return 'open';
+    if (snap.procs.some(p => p.hasWindow && copies.includes(p.pid))) return 'open'; // a background copy opened the game
     if (mine.length && !seen) { seen = true; deadline = Date.now() + 30000; } // running, still loading
     if (seen && !snap.procs.some(p => !before.has(p.pid))) return 'gone';
   }
   // Running but no window yet (slow PC), or we couldn't look at all: never call
   // that a failure, or the retry would open the game twice.
   return seen || !looked ? 'open' : 'gone';
+}
+
+// Keeps the details of failed launches in launch-errors.txt (on this PC only, no
+// logins in it), so there is something to look at when Roblox just vanishes.
+async function noteFailedLaunch(acc, { attempt, mode, direct, startedAt, before }) {
+  try {
+    const now = await launcher.snapshotRoblox().catch(() => null);
+    const held = await launcher.isLockHeld().catch(() => 'unknown');
+    const list = procs => procs.map(p => `${p.pid}${p.hasWindow ? ' window' : ' no window'}${p.tray ? ' background copy' : ''}`).join(', ') || 'none';
+    const text = [
+      `=== ${new Date().toLocaleString()}  v${app.getVersion()}  ${acc.username}  try ${attempt}, ${mode}, ${Math.round((Date.now() - startedAt) / 1000)}s in`,
+      `lock: app says ${launcher.isMultiRobloxOwned() ? 'ours' : 'not ours'}, Windows says ${held === true ? 'held' : held === false ? 'FREE' : held}; ${direct ? 'Roblox itself' : 'other launcher'}`,
+      `running before: ${list([...before.values()])}`,
+      `running after: ${now ? list(now.procs) : 'could not look'}`,
+      ...launcher.robloxSessionNotes(startedAt), '', ''].join('\r\n');
+    const old = await fs.promises.readFile(LAUNCH_ERRORS_FILE, 'utf8').catch(() => '');
+    await fs.promises.writeFile(LAUNCH_ERRORS_FILE, (old + text).slice(-200000));
+  } catch { /* only a note */ }
+}
+
+// The app can think it has the Multi-Roblox lock while it doesn't. Ask Windows,
+// and take it again if it's gone.
+async function recheckLock() {
+  if (!settings.multiRoblox || !launcher.isMultiRobloxOwned()) return;
+  if (await launcher.isLockHeld().catch(() => true)) return;
+  launcher.disableMultiRoblox();
+  await ensureMultiRoblox();
 }
 
 /**
@@ -642,13 +675,16 @@ async function joinWith(acc, opts) {
 
   launch.ticket = await ticketP; // re-throws here if the ticket fetch failed
 
-  // Launch, check that a client really came up, and try once more if it didn't.
+  // Launch, check that a client really came up, and try again if it didn't.
+  const startedAt = Date.now();
   for (let attempt = 1; ; attempt++) {
     // Right before starting (not earlier): a background copy left by a client you
     // just closed would grab this launch instead of a fresh client.
-    const left = await launcher.cleanupRobloxLeftovers().catch(() => null);
+    // So would a copy whose own game window you closed a moment ago.
+    const gameClosed = pid => Date.now() - (windowlessSince.get(String(pid)) ?? Infinity) >= 3000;
+    const left = await launcher.cleanupRobloxLeftovers(gameClosed).catch(() => null);
     const procs = left ? left.procs : await launcher.listRobloxProcesses().catch(() => []);
-    const before = new Set(procs.map(p => Number(p.pid)));
+    const before = new Map(procs.map(p => [Number(p.pid), p]));
     const { direct } = await launcher.launchUri(launcher.buildLaunchUri(launch));
     vault.update(acc.id, { lastUse: new Date().toISOString() });
     log(`${acc.username}: launching`);
@@ -661,9 +697,20 @@ async function joinWith(acc, opts) {
       err.launchCrash = true;
       throw err;
     }
-    if (!direct || attempt >= 2) throw new Error('Roblox closed before the game opened. Try Join Server again in a moment.');
+    await noteFailedLaunch(acc, { attempt, mode: launch.mode, direct, startedAt, before });
+    if (!direct || attempt >= 3) throw new Error('Roblox closed before the game opened. Close any Roblox still running, then press Join Server again.');
     log(`${acc.username}: Roblox didn't open, trying again`);
-    launch.ticket = await client.getAuthTicket(); // tickets only work once
+    // Start over with nothing remembered, like a restart of the app would.
+    launcher.forgetPlayer();
+    clients.delete(acc.id);
+    await recheckLock();
+    // Lost it with games open: launching now would close one of them.
+    if (settings.multiRoblox && !launcher.isMultiRobloxOwned() && (await launcher.listRobloxProcesses().catch(() => [])).length) {
+      throw new Error('Multi-Roblox turned off by itself. Click the red Multi-Roblox button, then launch again.');
+    }
+    if (attempt > 1) await new Promise(r => setTimeout(r, 3000));
+    if (joinCancel) return;
+    launch.ticket = await clientFor(acc).getAuthTicket(); // tickets only work once
   }
 
   // Watch closely for an "Authentication Failed" box for a bit, so the client is
@@ -682,7 +729,10 @@ let windowLabelMisses = 0;
 function startWindowLabeler() {
   if (windowLabelTimer) return;
   windowLabelMisses = 0;
+  let busy = false; // on a slow PC one look takes longer than 4s: never stack them up
   windowLabelTimer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
     try {
       if (settings.labelWindows === false) return;
       const wins = await launcher.getWindowAccounts(); // [{ hwnd, tracker }]
@@ -697,7 +747,7 @@ function startWindowLabeler() {
         const any = await launcher.listRobloxWindows().catch(() => []);
         if (!any.length && ++windowLabelMisses >= 3) { clearInterval(windowLabelTimer); windowLabelTimer = null; }
       }
-    } catch { /* transient */ }
+    } catch { /* transient */ } finally { busy = false; }
   }, 4000);
 }
 
